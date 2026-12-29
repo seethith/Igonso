@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="reader_cache" path="eh_reader_pages/" />
+    <cache-path name="shared_pages" path="shared_pages/" />
+    <files-path name="offline_downloads" path="downloads/" />
+</paths>
