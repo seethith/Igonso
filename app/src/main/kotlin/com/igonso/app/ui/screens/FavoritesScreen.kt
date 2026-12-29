@@ -102,8 +102,10 @@ import com.igonso.app.data.IgonsoDownloadManager
 import com.igonso.app.data.PageBookmark
 import com.igonso.app.data.ReadHistoryEntry
 import com.igonso.app.ui.components.EditorialChannelBar
-import com.igonso.app.ui.components.HitonseeGalleryCard
+import com.igonso.app.ui.components.IgonsoGalleryCard
+import com.igonso.app.ui.components.IgonsoGallerySkeletonGrid
 import com.igonso.app.ui.components.ObsidianGlassCard
+import com.igonso.app.ui.components.igonsoTextFieldColors
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
 import com.igonso.eh.model.GallerySummary
@@ -123,7 +125,7 @@ private enum class FavFilterMode(val label: String) {
 }
 
 /**
- * Hitonsee-styled Library Tab (`云端收藏 | 离线下载 | 浏览历史`, v0.4.0):
+ * Igonso Library Tab (`云端收藏 | 离线书架 | 单页书签 | 浏览历史`):
  * - Cloud 10 folders + instant local multi-tag filter (auto-resets on folder switch + load-more helper)
  * - Controller-scoped `.cbz` export with progress bar (never cancels on tab switch!) + cached offline covers
  * - Local search in Offline Downloads & Reading History, Clear History confirm dialog & single-item delete
@@ -158,7 +160,7 @@ fun FavoritesScreen(
     var showSearchInput by remember { mutableStateOf(false) }
     var localFilterQuery by remember { mutableStateOf("") }
 
-    // Hitonsee local instant multi-tag Favorites Filter state
+    // Local instant multi-tag Favorites Filter state
     var showFilterSheet by remember { mutableStateOf(false) }
     var filterMode by remember { mutableStateOf(FavFilterMode.AND) }
     var selectedFilterTags by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -206,6 +208,9 @@ fun FavoritesScreen(
     val offlineListState = rememberLazyListState()
     val bookmarksListState = rememberLazyListState()
     val progressByGid = remember(history) { history.associate { it.gid to it.lastPage } }
+    val downloadedGids = remember(downloadTasks) {
+        downloadTasks.filter { it.status == DownloadStatus.COMPLETED }.mapTo(HashSet()) { it.gid }
+    }
 
     LaunchedEffect(scrollToTopNonce) {
         if (scrollToTopNonce > 0) {
@@ -392,12 +397,7 @@ fun FavoritesScreen(
                                 resetLocalFavFilters()
                                 controller.refreshFavorites(favState.selectedSlot, favSearchText)
                             }),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                                unfocusedBorderColor = OledColors.Hairline,
-                                focusedTextColor = OledColors.TextPrimary,
-                                unfocusedTextColor = OledColors.TextPrimary,
-                            ),
+                            colors = igonsoTextFieldColors(),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -523,9 +523,10 @@ fun FavoritesScreen(
                     ) {
                         when {
                             favState.isLoading && favState.items.isEmpty() -> {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    CircularProgressIndicator(strokeWidth = 2.5.dp)
-                                }
+                                IgonsoGallerySkeletonGrid(
+                                    columns = cols,
+                                    bottomPaddingDp = bottomPaddingDp,
+                                )
                             }
                             favState.error.isNotBlank() && favState.items.isEmpty() -> {
                                 Box(
@@ -584,10 +585,11 @@ fun FavoritesScreen(
                                     modifier = Modifier.fillMaxSize(),
                                 ) {
                                     items(filteredFavItems, key = { it.gid }) { g ->
-                                        HitonseeGalleryCard(
+                                        IgonsoGalleryCard(
                                             engine = controller.engine,
                                             summary = g,
                                             progressPage = progressByGid[g.gid],
+                                            isDownloaded = g.gid in downloadedGids,
                                             onClick = { onOpenDetail(g.gid, g.token, g.coverUrl) },
                                         )
                                     }
@@ -651,6 +653,7 @@ fun FavoritesScreen(
                             }
                         },
                         singleLine = true,
+                        colors = igonsoTextFieldColors(),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                     )
@@ -852,6 +855,7 @@ fun FavoritesScreen(
                             }
                         },
                         singleLine = true,
+                        colors = igonsoTextFieldColors(),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                     )
@@ -980,6 +984,7 @@ fun FavoritesScreen(
                             }
                         },
                         singleLine = true,
+                        colors = igonsoTextFieldColors(),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
                     )
@@ -1016,10 +1021,11 @@ fun FavoritesScreen(
                             )
                         }
                         items(filteredHistory, key = { it.gid }) { entry ->
-                            HitonseeGalleryCard(
+                            IgonsoGalleryCard(
                                 engine = controller.engine,
                                 summary = entry.toSummary(),
                                 progressPage = entry.lastPage,
+                                isDownloaded = entry.gid in downloadedGids,
                                 onClick = { onOpenDetail(entry.gid, entry.token, entry.coverUrl) },
                                 onLongClick = { deleteHistoryTarget = entry },
                             )
@@ -1030,7 +1036,7 @@ fun FavoritesScreen(
         }
     }
 
-    // Hitonsee-style Instant Multi-Tag Favorites Filter Sheet
+    // Instant Multi-Tag Favorites Filter Sheet
     if (showFilterSheet) {
         val translator = controller.engine.tagTranslator
         val tagFreq = remember(favState.items) {

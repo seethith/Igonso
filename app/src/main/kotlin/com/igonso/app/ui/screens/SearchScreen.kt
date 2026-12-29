@@ -7,6 +7,11 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,7 +34,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -69,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.igonso.app.LocalSuppressAutoLock
 import com.igonso.app.ui.components.ObsidianGlassCard
+import com.igonso.app.ui.components.igonsoTextFieldColors
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
 import com.igonso.eh.model.EhCategory
@@ -92,9 +98,9 @@ private fun parseGalleryDirectLink(raw: String): Pair<Long, String>? {
 }
 
 /**
- * Dedicated Hitonsee-styled Search & Official E-Hentai Reverse Image Search screen:
+ * Dedicated Igonso Search & Official E-Hentai Reverse Image Search screen:
  * - Instant Gallery URL detector (`e-hentai.org/g/gid/token` or `g/gid/token`) for 1-tap direct open
- * - Bilingual Chinese/English tag autocomplete (async full-dictionary ranked search)
+ * - Bilingual Chinese/English tag autocomplete (async full-dictionary ranked search + 1-tap exclude)
  * - Valid E-Hentai syntax presets (`other:"full color$"`, `language:chinese$`, `-other:"ai generated$"`)
  * - Stream-first OOM-safe Reverse Image Search (off Main thread, suppresses auto-lock during photo picker)
  */
@@ -150,7 +156,8 @@ fun SearchScreen(
     }
 
     val suggestions by produceState<List<EhTagSuggestion>>(initialValue = emptyList(), key1 = keyword) {
-        val frag = keyword.substringAfterLast(' ').trim()
+        val rawFrag = keyword.substringAfterLast(' ').trim()
+        val frag = rawFrag.removePrefix("-").trim('"')
         if (frag.isEmpty()) {
             value = emptyList()
         } else {
@@ -204,7 +211,7 @@ fun SearchScreen(
                 keyboard?.hide()
                 onBack()
             }) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
             }
             OutlinedTextField(
                 value = keyword,
@@ -221,12 +228,7 @@ fun SearchScreen(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { triggerSearch() }),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = OledColors.Hairline,
-                    focusedTextColor = OledColors.TextPrimary,
-                    unfocusedTextColor = OledColors.TextPrimary,
-                ),
+                colors = igonsoTextFieldColors(),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.weight(1f),
             )
@@ -286,7 +288,7 @@ fun SearchScreen(
             // Bilingual Tag Autocomplete suggestions
             if (suggestions.isNotEmpty()) {
                 ObsidianGlassCard(accent = MaterialTheme.colorScheme.primary) {
-                    Text("中文标签自动补全（点击填入，支持 `-` 排除前缀）", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text("中文标签自动补全（点按填入，或点右侧排除）", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     suggestions.forEach { s ->
                         Row(
                             modifier = Modifier
@@ -299,7 +301,8 @@ fun SearchScreen(
                                     keyword = "$prefix$formatted "
                                 }
                                 .padding(vertical = 5.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 text = "${s.zhName} (${s.namespace}:${s.rawName})",
@@ -307,7 +310,24 @@ fun SearchScreen(
                                 fontSize = 13.sp,
                                 modifier = Modifier.weight(1f),
                             )
-                            Text("填入", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp)
+                            Text("填入", color = MaterialTheme.colorScheme.primary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = OledColors.Danger.copy(alpha = 0.14f),
+                                border = BorderStroke(0.5.dp, OledColors.Danger.copy(alpha = 0.45f)),
+                                modifier = Modifier.clickable {
+                                    val prefix = if (' ' in keyword) keyword.substringBeforeLast(' ') + " " else ""
+                                    keyword = "$prefix-${s.toSearchToken()} "
+                                },
+                            ) {
+                                Text(
+                                    text = "- 排除",
+                                    color = OledColors.Danger,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -417,80 +437,88 @@ fun SearchScreen(
                         tint = OledColors.TextSecondary,
                     )
                 }
-                if (showAdvanced) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        EhCategory.entries.filter { it != EhCategory.PRIVATE }.forEach { cat ->
-                            val active = cat in selectedCategories
-                            val catColor = Color(cat.colorHex)
-                            Surface(
-                                shape = RoundedCornerShape(7.dp),
-                                color = if (active) catColor.copy(alpha = 0.25f) else OledColors.SurfaceElevated,
-                                border = BorderStroke(1.dp, if (active) catColor else OledColors.Hairline),
-                                modifier = Modifier.clickable {
-                                    selectedCategories = if (active) selectedCategories - cat else selectedCategories + cat
-                                },
-                            ) {
-                                Text(
-                                    text = cat.zhLabel,
-                                    color = if (active) catColor else OledColors.TextSecondary,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                                )
+                AnimatedVisibility(
+                    visible = showAdvanced,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            EhCategory.entries.filter { it != EhCategory.PRIVATE }.forEach { cat ->
+                                val active = cat in selectedCategories
+                                val catColor = Color(cat.colorHex)
+                                Surface(
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = if (active) catColor.copy(alpha = 0.25f) else OledColors.SurfaceElevated,
+                                    border = BorderStroke(1.dp, if (active) catColor else OledColors.Hairline),
+                                    modifier = Modifier.clickable {
+                                        selectedCategories = if (active) selectedCategories - cat else selectedCategories + cat
+                                    },
+                                ) {
+                                    Text(
+                                        text = cat.zhLabel,
+                                        color = if (active) catColor else OledColors.TextSecondary,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        listOf(0 to "星级不限", 2 to "≥2★", 3 to "≥3★", 4 to "≥4★", 5 to "5★").forEach { (r, label) ->
-                            val active = minRating == r
-                            Surface(
-                                shape = RoundedCornerShape(7.dp),
-                                color = if (active) MaterialTheme.colorScheme.primaryContainer else OledColors.SurfaceElevated,
-                                border = BorderStroke(1.dp, if (active) MaterialTheme.colorScheme.primary else OledColors.Hairline),
-                                modifier = Modifier.clickable { minRating = r },
-                            ) {
-                                Text(
-                                    text = label,
-                                    color = if (active) MaterialTheme.colorScheme.primary else OledColors.TextSecondary,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(0 to "星级不限", 2 to "≥2★", 3 to "≥3★", 4 to "≥4★", 5 to "5★").forEach { (r, label) ->
+                                val active = minRating == r
+                                Surface(
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = if (active) MaterialTheme.colorScheme.primaryContainer else OledColors.SurfaceElevated,
+                                    border = BorderStroke(1.dp, if (active) MaterialTheme.colorScheme.primary else OledColors.Hairline),
+                                    modifier = Modifier.clickable { minRating = r },
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (active) MaterialTheme.colorScheme.primary else OledColors.TextSecondary,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = minPagesText,
-                            onValueChange = { minPagesText = it.filter(Char::isDigit).take(5) },
-                            label = { Text("最少页数", fontSize = 11.sp) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedTextField(
-                            value = maxPagesText,
-                            onValueChange = { maxPagesText = it.filter(Char::isDigit).take(5) },
-                            label = { Text("最多页数", fontSize = 11.sp) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = minPagesText,
+                                onValueChange = { minPagesText = it.filter(Char::isDigit).take(5) },
+                                label = { Text("最少页数", fontSize = 11.sp) },
+                                singleLine = true,
+                                colors = igonsoTextFieldColors(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = maxPagesText,
+                                onValueChange = { maxPagesText = it.filter(Char::isDigit).take(5) },
+                                label = { Text("最多页数", fontSize = 11.sp) },
+                                singleLine = true,
+                                colors = igonsoTextFieldColors(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("包含已删除画廊 (f_sh)", color = OledColors.TextSecondary, fontSize = 12.sp)
-                        Switch(checked = showExpunged, onCheckedChange = { showExpunged = it })
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("包含已删除画廊 (f_sh)", color = OledColors.TextSecondary, fontSize = 12.sp)
+                            Switch(checked = showExpunged, onCheckedChange = { showExpunged = it })
+                        }
                     }
                 }
             }

@@ -1,11 +1,10 @@
 package com.igonso.app.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,6 +21,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,12 +38,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,25 +74,32 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.igonso.app.data.DownloadStatus
 import com.igonso.app.data.IgonsoEngine
 import com.igonso.app.ui.components.EditorialChannelBar
-import com.igonso.app.ui.components.HitonseeGalleryCard
+import com.igonso.app.ui.components.IgonsoGalleryCard
+import com.igonso.app.ui.components.IgonsoGallerySkeletonGrid
+import com.igonso.app.ui.components.IgonsoShimmerBox
+import com.igonso.app.ui.components.igonsoTextFieldColors
+import com.igonso.app.ui.components.igonsoTextFieldColors
 import com.igonso.app.ui.components.specularRimBrush
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.EhSite
+import com.igonso.eh.model.GallerySummary
 import com.igonso.eh.model.SearchTab
 import com.igonso.eh.model.SpriteRegion
 import com.igonso.eh.model.ToplistPeriod
@@ -144,19 +157,7 @@ fun EhAsyncBitmapImage(
                 )
             }
             isLoading -> {
-                val pulse = rememberInfiniteTransition(label = "cover-pulse")
-                val alpha by pulse.animateFloat(
-                    initialValue = 0.25f,
-                    targetValue = 0.65f,
-                    animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-                    label = "cover-alpha",
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .alpha(alpha)
-                        .background(OledColors.Hairline),
-                )
+                IgonsoShimmerBox(modifier = Modifier.fillMaxSize())
             }
             else -> {
                 Text(if (allowTapRetry) "重试" else "加载失败", color = OledColors.TextSecondary, fontSize = 10.sp)
@@ -180,10 +181,16 @@ fun BrowseScreen(
     val labState by controller.lab.collectAsState()
     val uiPrefs by controller.uiPrefs.collectAsState()
     val history by controller.readHistory.collectAsState()
+    val downloadTasks by controller.downloadTasks.collectAsState()
+    val context = LocalContext.current
     val gridState = rememberLazyGridState()
     var showFilterSheet by remember { mutableStateOf(false) }
+    var longPressedGallery by remember { mutableStateOf<GallerySummary?>(null) }
 
     val progressByGid = remember(history) { history.associate { it.gid to it.lastPage } }
+    val downloadedGids = remember(downloadTasks) {
+        downloadTasks.filter { it.status == DownloadStatus.COMPLETED }.mapTo(HashSet()) { it.gid }
+    }
     val hasActiveFilter = uiPrefs.onlyChinese || uiPrefs.hideAi ||
         state.selectedCategories.isNotEmpty() || state.minRating > 0 ||
         state.minPages > 0 || state.maxPages > 0 || state.showExpunged
@@ -220,7 +227,7 @@ fun BrowseScreen(
             .fillMaxSize()
             .background(OledColors.Background),
     ) {
-        // Hitonsee Editorial Top Header
+        // Editorial Top Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -267,25 +274,27 @@ fun BrowseScreen(
                 }
             }
 
-            IconButton(
-                onClick = { showFilterSheet = true },
-                modifier = Modifier.size(38.dp).testTag("browse_filter_btn"),
-            ) {
-                Box {
-                    Icon(
-                        Icons.Rounded.FilterList,
-                        contentDescription = "快速筛选",
-                        tint = if (hasActiveFilter) MaterialTheme.colorScheme.primary else OledColors.TextPrimary,
-                        modifier = Modifier.size(21.dp),
-                    )
-                    if (hasActiveFilter) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary),
+            if (state.tab != SearchTab.TOPLIST) {
+                IconButton(
+                    onClick = { showFilterSheet = true },
+                    modifier = Modifier.size(38.dp).testTag("browse_filter_btn"),
+                ) {
+                    Box {
+                        Icon(
+                            Icons.Rounded.FilterList,
+                            contentDescription = "快速筛选",
+                            tint = if (hasActiveFilter) MaterialTheme.colorScheme.primary else OledColors.TextPrimary,
+                            modifier = Modifier.size(21.dp),
                         )
+                        if (hasActiveFilter) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary),
+                            )
+                        }
                     }
                 }
             }
@@ -464,19 +473,28 @@ fun BrowseScreen(
             ) {
                 when {
                     state.isLoading && state.items.isEmpty() -> {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator(strokeWidth = 2.5.dp)
-                                Spacer(Modifier.height(10.dp))
-                                Text(
-                                    text = "正在直连 ${state.site.displayName}...",
-                                    color = OledColors.TextSecondary,
-                                    fontSize = 12.sp,
-                                )
-                            }
-                        }
+                        IgonsoGallerySkeletonGrid(
+                            columns = uiPrefs.gridColumns,
+                            bottomPaddingDp = bottomPaddingDp,
+                        )
                     }
                     state.error.isNotBlank() && state.items.isEmpty() -> {
+                        val lowerErr = state.error.lowercase()
+                        val isQuota = lowerErr.contains("509") || lowerErr.contains("配额")
+                        val isSadPanda = lowerErr.contains("sad panda") || lowerErr.contains("igneous")
+                        val isBan = lowerErr.contains("ban") || lowerErr.contains("封禁")
+                        val headline = when {
+                            isQuota -> "图片配额已达上限 (509)"
+                            isSadPanda -> "ExHentai 里站需要有效登录权限"
+                            isBan -> "当前 IP 已被临时限流"
+                            else -> "加载失败"
+                        }
+                        val hint = when {
+                            isQuota -> "后台下载与预取已自动暂停。可等待配额恢复、前往网络实验室切换代理，或使用免费账号登录。"
+                            isSadPanda -> "当前 Cookie 尚未获得里站 igneous 权限，请重新验证账号或切回 E-Hentai 表站。"
+                            isBan -> "请求过于频繁或共享出口 IP 被限，请稍候片刻或切换网络通道后再试。"
+                            else -> state.error
+                        }
                         Box(
                             Modifier
                                 .fillMaxSize()
@@ -488,15 +506,43 @@ fun BrowseScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Text(state.error, color = OledColors.Danger, fontSize = 13.sp)
+                                Surface(
+                                    shape = CircleShape,
+                                    color = OledColors.Danger.copy(alpha = 0.14f),
+                                    modifier = Modifier.size(52.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.Rounded.WarningAmber,
+                                            contentDescription = null,
+                                            tint = OledColors.Danger,
+                                            modifier = Modifier.size(26.dp),
+                                        )
+                                    }
+                                }
+                                Text(headline, color = OledColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text(
+                                    text = hint,
+                                    color = OledColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                    textAlign = TextAlign.Center,
+                                )
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Button(onClick = { controller.refreshBrowse() }) {
+                                    Button(onClick = { controller.refreshBrowse() }, shape = RoundedCornerShape(10.dp)) {
                                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text("重试")
                                     }
-                                    OutlinedButton(onClick = onOpenDevConsole) {
-                                        Text("网络排查")
+                                    if (isSadPanda) {
+                                        OutlinedButton(onClick = onOpenLogin, shape = RoundedCornerShape(10.dp)) {
+                                            Text("账号验证")
+                                        }
+                                    } else {
+                                        OutlinedButton(onClick = onOpenDevConsole, shape = RoundedCornerShape(10.dp)) {
+                                            Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("网络设置")
+                                        }
                                     }
                                 }
                             }
@@ -554,11 +600,13 @@ fun BrowseScreen(
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             items(state.items, key = { it.gid }) { gallery ->
-                                HitonseeGalleryCard(
+                                IgonsoGalleryCard(
                                     engine = controller.engine,
                                     summary = gallery,
                                     progressPage = progressByGid[gallery.gid],
+                                    isDownloaded = gallery.gid in downloadedGids,
                                     onClick = { onOpenDetail(gallery.gid, gallery.token, gallery.coverUrl) },
+                                    onLongClick = { longPressedGallery = gallery },
                                 )
                             }
                             if (state.isLoadingMore) {
@@ -591,6 +639,81 @@ fun BrowseScreen(
         }
     }
 
+    longPressedGallery?.let { item ->
+        val isFav = item.favoriteSlot != null
+        ModalBottomSheet(
+            onDismissRequest = { longPressedGallery = null },
+            containerColor = OledColors.Surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = item.titleJpn.ifBlank { item.title },
+                    color = OledColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "#${item.gid} · ${item.category.zhLabel} · ${item.pages}P",
+                    color = OledColors.TextSecondary,
+                    fontSize = 11.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = {
+                            longPressedGallery = null
+                            if (!labState.authCookie.isLoggedIn) {
+                                Toast.makeText(context, "请先登录后再使用云端收藏夹", Toast.LENGTH_SHORT).show()
+                                onOpenLogin()
+                            } else {
+                                controller.updateGalleryFavorite(
+                                    gid = item.gid,
+                                    token = item.token,
+                                    favcat = if (isFav) null else 0,
+                                ) { _, msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(
+                            if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isFav) "取消收藏" else "快速收藏", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val url = "${state.site.baseUrl}/g/${item.gid}/${item.token}/"
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("gallery_url", url))
+                            longPressedGallery = null
+                            Toast.makeText(context, "已复制画廊链接", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("复制链接", fontSize = 12.sp)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+
     if (showFilterSheet) {
         var draftCats by remember(state.selectedCategories) { mutableStateOf(state.selectedCategories) }
         var draftMinRating by remember(state.minRating) { mutableIntStateOf(state.minRating) }
@@ -607,6 +730,8 @@ fun BrowseScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .imePadding()
+                    .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 18.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -686,6 +811,7 @@ fun BrowseScreen(
                         onValueChange = { draftMinPages = it.filter(Char::isDigit).take(5) },
                         label = { Text("最少页数", fontSize = 11.sp) },
                         singleLine = true,
+                        colors = igonsoTextFieldColors(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f),
                     )
@@ -694,6 +820,7 @@ fun BrowseScreen(
                         onValueChange = { draftMaxPages = it.filter(Char::isDigit).take(5) },
                         label = { Text("最多页数", fontSize = 11.sp) },
                         singleLine = true,
+                        colors = igonsoTextFieldColors(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f),
                     )

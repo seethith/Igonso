@@ -756,6 +756,7 @@ class IgonsoDownloadManager(
         }
     }
 
+    @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS") // Gson UnsafeAllocator can populate Kotlin non-null fields with null
     private fun loadPersistedIndex() {
         if (!indexFile.exists()) return
         runCatching {

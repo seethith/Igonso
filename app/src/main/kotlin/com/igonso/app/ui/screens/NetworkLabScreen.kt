@@ -23,7 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +56,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.igonso.app.BuildConfig
+import com.igonso.app.ui.components.igonsoTextFieldColors
 import com.igonso.app.ui.theme.IgonsoPalette
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
@@ -68,6 +70,7 @@ import com.igonso.eh.network.builtinEhDohServers
 @Composable
 fun NetworkLabScreen(
     controller: IgonsoController,
+    showDevConsole: Boolean = BuildConfig.DEBUG,
     onBack: () -> Unit,
     onOpenWebLogin: () -> Unit,
     onOpenDevConsole: () -> Unit,
@@ -77,9 +80,7 @@ fun NetworkLabScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     var proxyHost by remember(state.config.proxy.host) { mutableStateOf(state.config.proxy.host) }
     var proxyPort by remember(state.config.proxy.port) { mutableStateOf(state.config.proxy.port.toString()) }
-    var cookieDraft by remember(state.cookieInput, state.authCookie.isLoggedIn) {
-        mutableStateOf(if (state.authCookie.isLoggedIn) state.cookieInput else "")
-    }
+    var cookieDraft by remember { mutableStateOf("") }
     var hostsDraft by remember(state.customHostsText) { mutableStateOf(state.customHostsText) }
     var showClearCacheConfirm by remember { mutableStateOf(false) }
 
@@ -106,7 +107,7 @@ fun NetworkLabScreen(
                 keyboard?.hide()
                 onBack()
             }) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
             }
             Column {
                 Text("网络与引擎测试实验室", color = OledColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
@@ -141,12 +142,14 @@ fun NetworkLabScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
 
-            // 0. Quick entry to Dev Test Console
-            Button(
-                onClick = onOpenDevConsole,
-                modifier = Modifier.fillMaxWidth().testTag("lab_open_dev_console"),
-            ) {
-                Text("进入开发测试台（12 项体检 · 全链路日志 · 一键复制报告）", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            // 0. Quick entry to Dev Test Console (debug or 5-tap unlocked)
+            if (showDevConsole) {
+                Button(
+                    onClick = onOpenDevConsole,
+                    modifier = Modifier.fillMaxWidth().testTag("lab_open_dev_console"),
+                ) {
+                    Text("进入开发测试台（12 项体检 · 全链路日志 · 一键复制报告）", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
 
             // 1. Live Engine Diagnostics & 8-Page Benchmark
@@ -514,7 +517,16 @@ fun NetworkLabScreen(
                 OutlinedTextField(
                     value = cookieDraft,
                     onValueChange = { cookieDraft = it },
-                    label = { Text("或直接粘贴 Cookie（ipb_member_id=...; ipb_pass_hash=...; igneous=...）", fontSize = 11.sp) },
+                    label = {
+                        Text(
+                            if (state.authCookie.isLoggedIn) {
+                                "粘贴新 Cookie 覆盖（已加密保存，不回显明文凭据）"
+                            } else {
+                                "或直接粘贴 Cookie（ipb_member_id=...; ipb_pass_hash=...; igneous=...）"
+                            },
+                            fontSize = 11.sp,
+                        )
+                    },
                     minLines = 2,
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
@@ -528,6 +540,7 @@ fun NetworkLabScreen(
                         } else {
                             keyboard?.hide()
                             controller.saveCookieString(cookieDraft)
+                            cookieDraft = ""
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -576,7 +589,7 @@ fun NetworkLabScreen(
                 }
             }
 
-            // 6. Hitonsee 5 OLED Accent Palettes
+            // 6. Pure-Black OLED Accent Palettes
             LabCard(title = "六、纯黑 OLED 强调色板") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -677,11 +690,4 @@ private fun SelectablePill(
 }
 
 @Composable
-private fun oledFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedContainerColor = OledColors.Background,
-    unfocusedContainerColor = OledColors.Background,
-    focusedBorderColor = MaterialTheme.colorScheme.primary,
-    unfocusedBorderColor = OledColors.Hairline,
-    focusedTextColor = OledColors.TextPrimary,
-    unfocusedTextColor = OledColors.TextPrimary,
-)
+private fun oledFieldColors() = igonsoTextFieldColors()

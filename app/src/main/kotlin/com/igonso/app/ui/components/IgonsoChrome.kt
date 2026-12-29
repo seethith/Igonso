@@ -3,12 +3,18 @@ package com.igonso.app.ui.components
 import android.graphics.Bitmap
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -18,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -30,16 +37,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,6 +65,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -68,6 +84,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -78,6 +95,7 @@ import androidx.core.graphics.ColorUtils
 import com.igonso.app.data.IgonsoEngine
 import com.igonso.app.ui.screens.EhAsyncBitmapImage
 import com.igonso.app.ui.theme.OledColors
+import com.igonso.eh.model.FavoriteFolder
 import com.igonso.eh.model.GallerySummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -87,6 +105,11 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+private val CardBottomScrimBrush = Brush.verticalGradient(
+    listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))
+)
+private val TabularNumStyle = TextStyle(fontFeatureSettings = "tnum")
 
 enum class MainAppTab(val index: Int, val label: String, val icon: ImageVector) {
     EXPLORE(0, "探索", Icons.Rounded.Explore),
@@ -98,9 +121,23 @@ enum class MainAppTab(val index: Int, val label: String, val icon: ImageVector) 
     }
 }
 
-/**
- * Hitonsee-inspired specular obsidian hairline rim: subtle top reflection fading into pure black.
- */
+/** Unified pure-black OLED OutlinedTextField colors so no dialog/sheet leaks default M3 grey styling. */
+@Composable
+fun igonsoTextFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = MaterialTheme.colorScheme.primary,
+    unfocusedBorderColor = OledColors.Hairline,
+    focusedContainerColor = OledColors.Background,
+    unfocusedContainerColor = OledColors.Surface,
+    focusedTextColor = OledColors.TextPrimary,
+    unfocusedTextColor = OledColors.TextPrimary,
+    focusedLabelColor = MaterialTheme.colorScheme.primary,
+    unfocusedLabelColor = OledColors.TextSecondary,
+    focusedPlaceholderColor = OledColors.TextMuted,
+    unfocusedPlaceholderColor = OledColors.TextMuted,
+    cursorColor = MaterialTheme.colorScheme.primary,
+)
+
+/** Specular obsidian hairline rim: subtle top reflection fading into pure OLED black. */
 @Composable
 fun specularRimBrush(
     accent: Color? = null,
@@ -135,7 +172,108 @@ fun ObsidianGlassCard(
     }
 }
 
-/** Hitonsee-style cinematic ambient palette extracted from cover bitmap (zero extra network). */
+/** Smooth diagonal obsidian shimmer placeholder using drawBehind (zero recomposition per animation frame). */
+@Composable
+fun IgonsoShimmerBox(
+    modifier: Modifier = Modifier,
+    shimmerProgress: Float? = null,
+) {
+    val progress = shimmerProgress ?: run {
+        val transition = rememberInfiniteTransition(label = "igonso-shimmer")
+        val anim by transition.animateFloat(
+            initialValue = -0.5f,
+            targetValue = 1.5f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1_250, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "igonso-shimmer-x",
+        )
+        anim
+    }
+    Box(
+        modifier = modifier.drawBehind {
+            val w = size.width
+            val h = size.height
+            drawRect(Color(0xFF0E0E13))
+            val startX = w * progress
+            val brush = Brush.linearGradient(
+                colors = listOf(
+                    Color(0xFF0E0E13),
+                    Color(0xFF1C1C26),
+                    Color(0xFF0E0E13),
+                ),
+                start = Offset(startX - w * 0.45f, 0f),
+                end = Offset(startX + w * 0.45f, h * 0.65f),
+            )
+            drawRect(brush)
+        },
+    )
+}
+
+/** Synchronized multi-column OLED gallery skeleton grid (single shared shimmer clock across all cards!). */
+@Composable
+fun IgonsoGallerySkeletonGrid(
+    columns: Int = 2,
+    itemCount: Int = 8,
+    bottomPaddingDp: Int = 88,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "grid-skeleton-clock")
+    val sharedProgress by transition.animateFloat(
+        initialValue = -0.5f,
+        targetValue = 1.5f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1_250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "grid-skeleton-x",
+    )
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns.coerceIn(2, 3)),
+        contentPadding = PaddingValues(
+            start = 12.dp,
+            end = 12.dp,
+            top = 6.dp,
+            bottom = bottomPaddingDp.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        userScrollEnabled = false,
+        modifier = modifier.fillMaxSize(),
+    ) {
+        items(itemCount) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                IgonsoShimmerBox(
+                    shimmerProgress = sharedProgress,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(0.71f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(0.5.dp, OledColors.BorderSubtle, RoundedCornerShape(10.dp)),
+                )
+                Spacer(Modifier.height(6.dp))
+                IgonsoShimmerBox(
+                    shimmerProgress = sharedProgress,
+                    modifier = Modifier
+                        .fillMaxWidth(0.86f)
+                        .height(11.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                )
+                Spacer(Modifier.height(5.dp))
+                IgonsoShimmerBox(
+                    shimmerProgress = sharedProgress,
+                    modifier = Modifier
+                        .fillMaxWidth(0.55f)
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                )
+            }
+        }
+    }
+}
+
+/** Cinematic ambient palette extracted from cover bitmap (zero extra network). */
 @Immutable
 data class CoverAmbientPalette(
     val glow: Color,
@@ -221,7 +359,7 @@ fun extractAmbientPaletteFromBitmap(bitmap: Bitmap): CoverAmbientPalette? {
 
 private data class TabSlot(val x: Float, val width: Float)
 
-/** Hitonsee Editorial Magazine Channel Bar: scrollable, ≥44dp touch targets, zero jump-in snap. */
+/** Editorial Magazine Channel Bar: scrollable, >=44dp touch targets, drawBehind indicator (zero frame recomposition). */
 @Composable
 fun <T> EditorialChannelBar(
     items: List<T>,
@@ -244,6 +382,7 @@ fun <T> EditorialChannelBar(
     var snappedInitial by remember { mutableStateOf(false) }
 
     val minIndicatorPx = with(density) { 16.dp.toPx() }
+    val indicatorHeightPx = with(density) { 2.5.dp.toPx() }
     LaunchedEffect(activeSlot) {
         val slot = activeSlot ?: return@LaunchedEffect
         val targetX = slot.x + slot.width * 0.22f
@@ -270,7 +409,20 @@ fun <T> EditorialChannelBar(
     Box(
         modifier = modifier
             .height(44.dp)
-            .horizontalScroll(scrollState),
+            .horizontalScroll(scrollState)
+            .drawBehind {
+                val w = indicatorW.value
+                if (w > 0f) {
+                    val x = indicatorX.value
+                    val top = size.height - indicatorHeightPx
+                    drawRoundRect(
+                        brush = indicatorBrush,
+                        topLeft = Offset(x, top),
+                        size = Size(w, indicatorHeightPx),
+                        cornerRadius = CornerRadius(indicatorHeightPx / 2f, indicatorHeightPx / 2f),
+                    )
+                }
+            },
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -284,7 +436,8 @@ fun <T> EditorialChannelBar(
                     modifier = Modifier
                         .fillMaxHeight()
                         .onGloballyPositioned { coords ->
-                            slots[idx] = TabSlot(coords.positionInParent().x, coords.size.width.toFloat())
+                            val next = TabSlot(coords.positionInParent().x, coords.size.width.toFloat())
+                            if (slots[idx] != next) slots[idx] = next
                         }
                         .semantics {
                             role = Role.Tab
@@ -303,27 +456,16 @@ fun <T> EditorialChannelBar(
                         text = labelOf(item),
                         fontSize = if (isSelected) (fontSizeSp + 1f).sp else fontSizeSp.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSelected) OledColors.TextPrimary else OledColors.TextSecondary.copy(alpha = 0.7f),
+                        color = if (isSelected) OledColors.TextPrimary else OledColors.TextSecondary.copy(alpha = 0.72f),
                         maxLines = 1,
                     )
                 }
             }
         }
-        if (indicatorW.value > 0f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .offset { IntOffset(indicatorX.value.roundToInt(), 0) }
-                    .width(with(density) { indicatorW.value.toDp() })
-                    .height(2.5.dp)
-                    .clip(CircleShape)
-                    .background(indicatorBrush),
-            )
-        }
     }
 }
 
-/** Hitonsee Borderless Feathered Pure-Black OLED Bottom Bar with touch guard & reselect-to-top. */
+/** Borderless Feathered Pure-Black OLED Bottom Bar with touch guard & reselect-to-top. */
 @Composable
 fun BorderlessFeatheredBottomBar(
     selectedTab: MainAppTab,
@@ -343,12 +485,11 @@ fun BorderlessFeatheredBottomBar(
     val barHeight = 56.dp
     val animatedIndex by animateFloatAsState(
         targetValue = selectedTab.index.toFloat(),
-        animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
         label = "bottom-tab-index",
     )
-    val travelFraction = (animatedIndex - floor(animatedIndex)).coerceIn(0f, 1f)
-    val dotStretchX = 1f + 0.85f * sin(travelFraction * PI).toFloat()
     val primary = MaterialTheme.colorScheme.primary
+    val density = LocalDensity.current
 
     Box(
         modifier = modifier
@@ -358,7 +499,6 @@ fun BorderlessFeatheredBottomBar(
             .padding(top = 14.dp),
         contentAlignment = Alignment.BottomCenter,
     ) {
-        // Consume taps on the solid bottom bar band so empty margins never click gallery cards underneath
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -376,8 +516,10 @@ fun BorderlessFeatheredBottomBar(
                     .fillMaxWidth()
                     .height(barHeight),
             ) {
-                val itemWidth = maxWidth / MainAppTab.ordered.size
+                val itemWidthPx = with(density) { (maxWidth / MainAppTab.ordered.size).toPx() }
                 val dotWidth = 5.dp
+                val dotWidthPx = with(density) { dotWidth.toPx() }
+                val dotBottomY = with(density) { (-2).dp.roundToPx() }
 
                 Row(modifier = Modifier.fillMaxSize()) {
                     MainAppTab.ordered.forEach { tab ->
@@ -434,14 +576,19 @@ fun BorderlessFeatheredBottomBar(
                     }
                 }
 
-                // Gliding accent dot at the bottom
-                val dotX = itemWidth * (animatedIndex + 0.5f) - dotWidth / 2
+                // Gliding accent dot positioned in layout phase (IntOffset lambda)
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .offset(x = dotX, y = (-2).dp)
+                        .offset {
+                            val xPx = itemWidthPx * (animatedIndex + 0.5f) - dotWidthPx / 2f
+                            IntOffset(xPx.roundToInt(), dotBottomY)
+                        }
                         .size(width = dotWidth, height = 3.5.dp)
-                        .graphicsLayer { scaleX = dotStretchX }
+                        .graphicsLayer {
+                            val travel = (animatedIndex - floor(animatedIndex)).coerceIn(0f, 1f)
+                            scaleX = 1f + 0.85f * sin(travel * PI).toFloat()
+                        }
                         .clip(CircleShape)
                         .background(primary),
                 )
@@ -450,13 +597,19 @@ fun BorderlessFeatheredBottomBar(
     }
 }
 
-/** Hitonsee-inspired ultra-clean OLED Gallery Card: borderless cover + subtle scrim + crisp metadata. */
+/**
+ * Ultra-clean pure-black OLED Gallery Card:
+ * - Subtle 0.5dp border so dark covers never melt into #000000
+ * - Favorite folder heart badge & offline downloaded indicator
+ * - Bottom hairline reading-progress bar + tabular-numeral metadata
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun HitonseeGalleryCard(
+fun IgonsoGalleryCard(
     engine: IgonsoEngine,
     summary: GallerySummary,
     progressPage: Int? = null,
+    isDownloaded: Boolean = false,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -475,6 +628,10 @@ fun HitonseeGalleryCard(
         if (summary.pages > 0) p.coerceIn(1, summary.pages) else p.coerceAtLeast(1)
     }
     val hasProgress = clampedProgress != null && clampedProgress > 1 && summary.pages > 0
+    val progressRatio = if (hasProgress) (clampedProgress.toFloat() / summary.pages.toFloat()).coerceIn(0.05f, 1f) else 0f
+    val favColor = summary.favoriteSlot?.let { slot ->
+        Color(FavoriteFolder.DEFAULT_COLORS.getOrElse(slot) { 0xFFE53935 })
+    }
 
     Column(
         modifier = modifier
@@ -499,7 +656,8 @@ fun HitonseeGalleryCard(
                 .fillMaxWidth()
                 .aspectRatio(0.71f)
                 .clip(RoundedCornerShape(10.dp))
-                .background(OledColors.SurfaceElevated),
+                .background(OledColors.SurfaceElevated)
+                .border(0.5.dp, OledColors.BorderSubtle, RoundedCornerShape(10.dp)),
         ) {
             EhAsyncBitmapImage(
                 engine = engine,
@@ -509,26 +667,22 @@ fun HitonseeGalleryCard(
                 allowTapRetry = false,
             )
 
-            // Bottom feathered scrim for clean legibility without blocky badges
+            // Pre-allocated bottom feathered scrim (zero per-recomposition allocation)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
+                    .height(48.dp)
                     .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.86f))
-                        )
-                    ),
+                    .background(CardBottomScrimBrush),
             )
 
-            // Slim category badge at top-left with WCAG luminance contrast
+            // Slim category badge at top-left
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(6.dp)
                     .clip(RoundedCornerShape(4.dp))
-                    .background(catColor.copy(alpha = 0.90f))
+                    .background(catColor.copy(alpha = 0.88f))
                     .padding(horizontal = 5.dp, vertical = 1.5.dp),
             ) {
                 Text(
@@ -540,31 +694,69 @@ fun HitonseeGalleryCard(
                 )
             }
 
-            // Optional language badge top-right
-            if (langBadge.isNotEmpty()) {
-                Box(
+            // Compact top-right cluster: Favorite heart + Offline icon + Language micro-pill
+            if (favColor != null || isDownloaded || langBadge.isNotEmpty()) {
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.Black.copy(alpha = 0.72f))
-                        .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                        .padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = langBadge,
-                        color = if (langBadge == "中") OledColors.Success else Color.White,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    if (favColor != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color.Black.copy(alpha = 0.72f))
+                                .padding(3.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Favorite,
+                                contentDescription = "已收藏",
+                                tint = favColor,
+                                modifier = Modifier.size(10.dp),
+                            )
+                        }
+                    }
+                    if (isDownloaded) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color.Black.copy(alpha = 0.72f))
+                                .padding(3.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.CloudDone,
+                                contentDescription = "已离线",
+                                tint = OledColors.Success,
+                                modifier = Modifier.size(10.dp),
+                            )
+                        }
+                    }
+                    if (langBadge.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color.Black.copy(alpha = 0.72f))
+                                .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                        ) {
+                            Text(
+                                text = langBadge,
+                                color = if (langBadge == "中") OledColors.Success else Color.White,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
                 }
             }
 
-            // Bottom row: rating left, page count (or highlighted read progress) right
+            // Bottom row: rating left, page count / progress right
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    .padding(horizontal = 7.dp, vertical = 5.dp),
+                    .padding(horizontal = 7.dp, vertical = if (hasProgress) 7.dp else 5.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -582,6 +774,7 @@ fun HitonseeGalleryCard(
                             color = Color.White,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
+                            style = TabularNumStyle,
                         )
                     }
                 } else {
@@ -598,6 +791,25 @@ fun HitonseeGalleryCard(
                         color = if (hasProgress) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.9f),
                         fontSize = 10.sp,
                         fontWeight = if (hasProgress) FontWeight.Bold else FontWeight.Medium,
+                        style = TabularNumStyle,
+                    )
+                }
+            }
+
+            // Hairline reading progress accent bar at the very bottom edge
+            if (hasProgress) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .align(Alignment.BottomStart)
+                        .background(Color.White.copy(alpha = 0.12f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progressRatio)
+                            .fillMaxHeight()
+                            .background(MaterialTheme.colorScheme.primary),
                     )
                 }
             }

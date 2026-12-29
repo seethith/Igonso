@@ -87,6 +87,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -111,6 +112,7 @@ import com.igonso.app.ui.viewmodel.IgonsoController
 import com.igonso.eh.model.GalleryDetail
 import com.igonso.eh.tags.EhCommentFilter
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.roundToInt
 
 private data class TagWikiInspectTarget(
@@ -127,11 +129,10 @@ private enum class DetailSectionTab(val label: String) {
 }
 
 /**
- * Hitonsee-inspired Cinematic Ambient Gallery Detail Screen (v0.4.0):
+ * Cinematic Ambient Gallery Detail Screen:
  * - Top ambient glow bleeds seamlessly behind the transparent status bar
- * - Offline snapshot fallback when reading downloaded galleries without internet
- * - Copy link / refresh header actions, safe preview pagination (zero infinite retry loop)
- * - Login-guarded rating with half-star snap, preserved comment draft + char counter, scrollable Torrents & Tag Wiki
+ * - Instant 0ms cover + skeleton preview while metadata loads, dynamic scrolling top-bar title
+ * - Offline snapshot fallback, memoized comment filtering, login-guided favorite/rating/comment actions
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -144,6 +145,7 @@ fun DetailScreen(
     onOpenGallery: (Long, String, String) -> Unit,
     onStartRead: (GalleryDetail, Int) -> Unit,
     onSearchTag: (String) -> Unit,
+    onOpenLogin: () -> Unit = {},
 ) {
     val state by controller.detail.collectAsState()
     val favState by controller.favorites.collectAsState()
@@ -188,6 +190,7 @@ fun DetailScreen(
 
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    var scrolledPastHeader by remember(gid) { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -211,17 +214,70 @@ fun DetailScreen(
 
         when {
             isCurrentLoading -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(strokeWidth = 2.5.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = statusTopDp + 64.dp, start = 18.dp, end = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
+                        if (coverUrl.isNotBlank()) {
+                            EhAsyncBitmapImage(
+                                engine = controller.engine,
+                                url = coverUrl,
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .width(114.dp)
+                                    .aspectRatio(0.71f)
+                                    .clip(RoundedCornerShape(10.dp)),
+                                allowTapRetry = false,
+                            )
+                        } else {
+                            com.igonso.app.ui.components.IgonsoShimmerBox(
+                                modifier = Modifier
+                                    .width(114.dp)
+                                    .aspectRatio(0.71f)
+                                    .clip(RoundedCornerShape(10.dp)),
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            com.igonso.app.ui.components.IgonsoShimmerBox(
+                                modifier = Modifier.fillMaxWidth().height(16.dp).clip(RoundedCornerShape(5.dp)),
+                            )
+                            com.igonso.app.ui.components.IgonsoShimmerBox(
+                                modifier = Modifier.fillMaxWidth(0.72f).height(14.dp).clip(RoundedCornerShape(5.dp)),
+                            )
+                            com.igonso.app.ui.components.IgonsoShimmerBox(
+                                modifier = Modifier.fillMaxWidth(0.5f).height(12.dp).clip(RoundedCornerShape(5.dp)),
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp), color = accent)
+                                Text("正在加载画廊元数据...", color = OledColors.TextSecondary, fontSize = 11.sp)
+                            }
+                        }
+                    }
                 }
             }
             currentError.isNotBlank() -> {
                 Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         Text(currentError, color = OledColors.Danger, fontSize = 13.sp)
-                        Spacer(Modifier.height(12.dp))
-                        Button(onClick = { controller.openGalleryDetail(gid, token, initialCoverUrl, forceRefresh = true) }) {
-                            Text("重试")
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { controller.openGalleryDetail(gid, token, initialCoverUrl, forceRefresh = true) }) {
+                                Text("重试")
+                            }
+                            if (!labState.authCookie.isLoggedIn) {
+                                OutlinedButton(onClick = onOpenLogin) {
+                                    Text("去登录")
+                                }
+                            }
                         }
                     }
                 }
@@ -231,6 +287,11 @@ fun DetailScreen(
                 val tokens = state.allPageTokens.ifEmpty { detail.pageTokens }
                 val translator = controller.engine.tagTranslator
                 val gridState = rememberLazyGridState()
+                LaunchedEffect(gridState) {
+                    snapshotFlow { gridState.firstVisibleItemIndex > 0 }
+                        .distinctUntilChanged()
+                        .collect { scrolledPastHeader = it }
+                }
                 val shouldAutoLoadMore by remember(
                     activeSection,
                     tokens.size,
@@ -253,6 +314,9 @@ fun DetailScreen(
                 }
                 LaunchedEffect(shouldAutoLoadMore) {
                     if (shouldAutoLoadMore) controller.loadMoreDetailPreviews()
+                }
+                val filteredComments = remember(detail.comments, uiPrefs.commentFilterKeywords) {
+                    EhCommentFilter.filterComments(detail.comments, uiPrefs.commentFilterKeywords)
                 }
 
                 LazyVerticalGrid(
@@ -347,7 +411,8 @@ fun DetailScreen(
                                             .clip(RoundedCornerShape(6.dp))
                                             .clickable {
                                                 if (!labState.authCookie.isLoggedIn) {
-                                                    Toast.makeText(context, "请先在「我的」登录账号后再评分", Toast.LENGTH_SHORT).show()
+                                                    Toast.makeText(context, "请先登录账号后再评分", Toast.LENGTH_SHORT).show()
+                                                    onOpenLogin()
                                                 } else {
                                                     showRatingDialog = true
                                                 }
@@ -589,13 +654,24 @@ fun DetailScreen(
                         }
 
                         DetailSectionTab.COMMENTS -> {
-                            val filteredComments = EhCommentFilter.filterComments(detail.comments, uiPrefs.commentFilterKeywords)
                             val hiddenCount = (detail.comments.size - filteredComments.size).coerceAtLeast(0)
                             val displayedComments = if (showHiddenComments) detail.comments else filteredComments
 
                             item(span = { GridItemSpan(4) }) {
                                 val trimmedLen = commentDraft.trim().length
                                 ObsidianGlassCard(contentPadding = 12.dp) {
+                                    if (!labState.authCookie.isLoggedIn) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text("登录 E-Hentai 账号后可发表评论与点赞", color = OledColors.TextSecondary, fontSize = 12.sp)
+                                            OutlinedButton(onClick = onOpenLogin, shape = RoundedCornerShape(8.dp)) {
+                                                Text("去登录", fontSize = 11.sp)
+                                            }
+                                        }
+                                    } else {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         OutlinedTextField(
                                             value = commentDraft,
@@ -635,6 +711,7 @@ fun DetailScreen(
                                                 Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "发表", tint = accent)
                                             }
                                         }
+                                    }
                                     }
                                     if (hiddenCount > 0) {
                                         Row(
@@ -719,7 +796,7 @@ fun DetailScreen(
                     }
                 }
 
-                // Hitonsee Floating Golden Thumb Bottom Action Bar (with navigationBarsPadding)
+                // Floating Golden Thumb Bottom Action Bar (with navigationBarsPadding)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -756,7 +833,7 @@ fun DetailScreen(
                             )
                         }
 
-                        // Heart Favorite button (login-guarded on both tap and long-press)
+                        // Heart Favorite button (login-guided + anti-double-tap loading indicator)
                         val isFav = detail.favoriteSlot != null
                         Surface(
                             shape = CircleShape,
@@ -766,9 +843,11 @@ fun DetailScreen(
                                 .size(44.dp)
                                 .clip(CircleShape)
                                 .combinedClickable(
+                                    enabled = !state.isUpdatingFavorite,
                                     onClick = {
                                         if (!labState.authCookie.isLoggedIn) {
-                                            Toast.makeText(context, "请先在「我的」登录账号后再收藏", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, "请先登录后使用云端收藏夹", Toast.LENGTH_SHORT).show()
+                                            onOpenLogin()
                                         } else if (isFav) {
                                             controller.loadCurrentFavoriteNote()
                                             showFavoritePicker = true
@@ -779,7 +858,8 @@ fun DetailScreen(
                                     onLongClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         if (!labState.authCookie.isLoggedIn) {
-                                            Toast.makeText(context, "请先在「我的」登录账号后再收藏", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, "请先登录后使用云端收藏夹", Toast.LENGTH_SHORT).show()
+                                            onOpenLogin()
                                         } else {
                                             controller.loadCurrentFavoriteNote()
                                             showFavoritePicker = true
@@ -788,12 +868,20 @@ fun DetailScreen(
                                 ),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                    contentDescription = "收藏（长按选夹）",
-                                    tint = if (isFav) OledColors.Danger else OledColors.TextPrimary,
-                                    modifier = Modifier.size(20.dp),
-                                )
+                                if (state.isUpdatingFavorite) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = accent,
+                                    )
+                                } else {
+                                    Icon(
+                                        if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                        contentDescription = "收藏（长按选夹）",
+                                        tint = if (isFav) OledColors.Danger else OledColors.TextPrimary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
 
@@ -938,10 +1026,16 @@ fun DetailScreen(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
             }
             Text(
-                text = if (state.isOfflineSnapshot && matchedDetail != null) "#$gid · 离线" else "#$gid",
-                color = OledColors.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
+                text = when {
+                    scrolledPastHeader && matchedDetail != null -> matchedDetail.titleJpn.ifBlank { matchedDetail.title }
+                    state.isOfflineSnapshot && matchedDetail != null -> "#$gid · 离线"
+                    else -> "#$gid"
+                },
+                color = if (scrolledPastHeader) OledColors.TextPrimary else OledColors.TextSecondary,
+                fontSize = if (scrolledPastHeader) 13.sp else 12.sp,
+                fontWeight = if (scrolledPastHeader) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             IconButton(

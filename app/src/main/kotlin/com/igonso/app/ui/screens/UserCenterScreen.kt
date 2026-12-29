@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
@@ -59,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -79,6 +81,7 @@ import com.igonso.app.BuildConfig
 import com.igonso.app.LocalCanUseDeviceAuth
 import com.igonso.app.LocalSuppressAutoLock
 import com.igonso.app.ui.components.ObsidianGlassCard
+import com.igonso.app.ui.components.igonsoTextFieldColors
 import com.igonso.app.ui.theme.IgonsoPalette
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
@@ -92,16 +95,19 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Hitonsee-styled User & Settings Center (Tab 3, v0.4.0):
+ * Igonso User & Settings Center (Tab 3):
  * - Account & live Image Limits, EhTagTranslation 60,000+ online sync
  * - Device-security-validated Privacy App Lock + auto-lock suppression on file pickers
  * - Confirmed async JSON Backup Import & Cache Clear
+ * - Release-gated Dev Console (always visible in debug; 5-tap version unlock in release)
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun UserCenterScreen(
     controller: IgonsoController,
     scrollToTopNonce: Int = 0,
+    devConsoleUnlocked: Boolean = BuildConfig.DEBUG,
+    onUnlockDevConsole: () -> Unit = {},
     onOpenLogin: () -> Unit,
     onOpenLab: () -> Unit,
     onOpenDevConsole: () -> Unit,
@@ -128,6 +134,7 @@ fun UserCenterScreen(
     var cacheClearedBanner by remember { mutableStateOf("") }
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     var showClearCacheConfirm by remember { mutableStateOf(false) }
+    var versionTapCount by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(scrollToTopNonce) {
         if (scrollToTopNonce > 0) {
@@ -397,12 +404,7 @@ fun UserCenterScreen(
                             keyboard?.hide()
                         }
                     }),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = OledColors.Hairline,
-                        focusedTextColor = OledColors.TextPrimary,
-                        unfocusedTextColor = OledColors.TextPrimary,
-                    ),
+                    colors = igonsoTextFieldColors(),
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
@@ -460,12 +462,7 @@ fun UserCenterScreen(
                             keyboard?.hide()
                         }
                     }),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = OledColors.Hairline,
-                        focusedTextColor = OledColors.TextPrimary,
-                        unfocusedTextColor = OledColors.TextPrimary,
-                    ),
+                    colors = igonsoTextFieldColors(),
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
@@ -508,7 +505,7 @@ fun UserCenterScreen(
         // 4. Appearance & Reader
         ObsidianGlassCard {
             Text("外观与阅读体验", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Text("Hitonsee 纯黑 OLED 调色板", color = OledColors.TextSecondary, fontSize = 11.sp)
+            Text("纯黑 OLED 强调色板", color = OledColors.TextSecondary, fontSize = 11.sp)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -604,6 +601,9 @@ fun UserCenterScreen(
             }
             SettingToggleRow("四角迷你阅读浮标", "左下角页码/速度，右下角时间电量", uiPrefs.showCornerHud) {
                 controller.updateUiPrefs(uiPrefs.copy(showCornerHud = it))
+            }
+            SettingToggleRow("阅读器节点/延迟遥测", "开启后顶栏展示 H@H 节点耗时与 nl 换线明细", uiPrefs.showReaderTelemetry) {
+                controller.updateUiPrefs(uiPrefs.copy(showReaderTelemetry = it))
             }
         }
 
@@ -735,18 +735,63 @@ fun UserCenterScreen(
                 subtitle = "${lab.config.routingMode.displayName} · 无SNI=${if (lab.config.sniBypassEnabled) "开" else "关"}",
                 onClick = onOpenLab,
             )
-            NavigationActionRow(
-                icon = Icons.Rounded.BugReport,
-                title = "12 项深度开发测试台",
-                subtitle = "一键 12 项体检 · H@H 节点监控 · 导出精简诊断报告",
-                onClick = onOpenDevConsole,
-            )
+            if (devConsoleUnlocked) {
+                NavigationActionRow(
+                    icon = Icons.Rounded.BugReport,
+                    title = "12 项深度开发测试台",
+                    subtitle = "一键 12 项体检 · H@H 节点监控 · 导出精简诊断报告",
+                    onClick = onOpenDevConsole,
+                )
+            }
             NavigationActionRow(
                 icon = Icons.Rounded.CleaningServices,
                 title = "清空图片与节点缓存",
                 subtitle = cacheClearedBanner.ifBlank { "释放磁盘封面/正图缓存并重置 H@H 黑名单（保留离线书架）" },
                 onClick = { showClearCacheConfirm = true },
             )
+        }
+
+        // 8. About & Release Dev-Mode Unlock
+        ObsidianGlassCard(
+            modifier = Modifier.clickable {
+                if (devConsoleUnlocked) {
+                    Toast.makeText(context, "Igonso v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · 开发者工具已开启", Toast.LENGTH_SHORT).show()
+                } else {
+                    versionTapCount++
+                    val remaining = 5 - versionTapCount
+                    if (remaining <= 0) {
+                        onUnlockDevConsole()
+                        Toast.makeText(context, "已解锁 12 项深度开发测试台", Toast.LENGTH_SHORT).show()
+                    } else if (remaining <= 2) {
+                        Toast.makeText(context, "再点 $remaining 次解锁开发测试台", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Rounded.Info, contentDescription = null, tint = OledColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text("关于 Igonso", color = OledColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            if (devConsoleUnlocked) "纯黑 OLED 客户端 · 开发者测试台已启用"
+                            else "纯黑 OLED 客户端 · Keystore 加密存储",
+                            color = OledColors.TextSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                Text(
+                    text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    color = OledColors.TextMuted,
+                    fontSize = 11.sp,
+                )
+            }
         }
     }
 
@@ -826,7 +871,11 @@ private fun SettingToggleRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {

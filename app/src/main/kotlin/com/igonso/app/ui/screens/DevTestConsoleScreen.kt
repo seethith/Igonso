@@ -21,11 +21,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.BugReport
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -119,7 +119,7 @@ fun DevTestConsoleScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -138,7 +138,7 @@ fun DevTestConsoleScreen(
                 onClick = { copyFullReportAsync() },
                 modifier = Modifier.testTag("dev_copy_report_icon"),
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = "复制报告", tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.Rounded.ContentCopy, contentDescription = "复制报告", tint = MaterialTheme.colorScheme.primary)
             }
         }
 
@@ -209,7 +209,7 @@ fun DevTestConsoleScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("12 项体检中...", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("一键 12 项体检", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -218,7 +218,7 @@ fun DevTestConsoleScreen(
                     onClick = { copyFullReportAsync("，一次粘贴不截断") },
                     modifier = Modifier.weight(1f).testTag("dev_copy_report_btn"),
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("复制报告", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -380,7 +380,7 @@ fun DevTestConsoleScreen(
                 )
 
                 ChecklistStepRow(
-                    step = "Test 9",
+                    step = "Step 9",
                     title = "单页 nl 换源协议实效审计 (单 nl vs 累计 nl)",
                     hint = "连跳 3 次验证 E 站真实返回的节点是否真正切换、是否存在 PHP 覆盖乒乓",
                     statusText = when {
@@ -399,7 +399,7 @@ fun DevTestConsoleScreen(
                 )
 
                 ChecklistStepRow(
-                    step = "Test 10",
+                    step = "Step 10",
                     title = "首页新本 vs 热门经典本对照压测",
                     hint = "对比刚传新本与经典热门本的 H@H 成功率与 404 比例，定位新本未同步问题",
                     statusText = when {
@@ -417,7 +417,7 @@ fun DevTestConsoleScreen(
                 )
 
                 ChecklistStepRow(
-                    step = "Test 11",
+                    step = "Step 11",
                     title = "官方 3 段雪碧图 CDN 专项审计 (连测 3 本)",
                     hint = "验证 3 段官方荷兰雪碧图源站永不进黑名单、解析 IP 与完整下载裁剪耗时",
                     statusText = when {
@@ -435,7 +435,7 @@ fun DevTestConsoleScreen(
                 )
 
                 ChecklistStepRow(
-                    step = "Test 12",
+                    step = "Step 12",
                     title = "15 页真人模拟阅读体感压测 (每页停留 1.5s)",
                     hint = "黄金用户体验指标：测 0ms 瞬切命中率、体感平均等待、失败率与内存峰值",
                     statusText = when {
@@ -507,7 +507,7 @@ fun DevTestConsoleScreen(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Icons.Default.BugReport, contentDescription = null, tint = if (onlyFailedTraces) OledColors.Danger else OledColors.TextSecondary, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Rounded.BugReport, contentDescription = null, tint = if (onlyFailedTraces) OledColors.Danger else OledColors.TextSecondary, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = if (onlyFailedTraces) "仅看失败 (开)" else "仅看失败 (关)",
@@ -520,7 +520,7 @@ fun DevTestConsoleScreen(
                         modifier = Modifier.clickable { controller.clearDiagnosticLogs() }.padding(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = OledColors.TextSecondary, modifier = Modifier.size(15.dp))
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = OledColors.TextSecondary, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(3.dp))
                         Text("清空日志", color = OledColors.TextSecondary, fontSize = 11.sp)
                     }

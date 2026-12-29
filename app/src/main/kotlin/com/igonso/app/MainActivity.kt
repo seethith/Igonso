@@ -69,6 +69,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -690,6 +691,7 @@ fun IgonsoAppRoot(
     var browseScrollTopNonce by remember { mutableIntStateOf(0) }
     var favScrollTopNonce by remember { mutableIntStateOf(0) }
     var userScrollTopNonce by remember { mutableIntStateOf(0) }
+    var devConsoleUnlocked by rememberSaveable { mutableStateOf(BuildConfig.DEBUG) }
     val saveableStateHolder = rememberSaveableStateHolder()
 
     val currentRoute = backStack.lastOrNull() ?: IgonsoRoute.MainTabs
@@ -804,6 +806,8 @@ fun IgonsoAppRoot(
                                         MainAppTab.USER -> UserCenterScreen(
                                             controller = controller,
                                             scrollToTopNonce = userScrollTopNonce,
+                                            devConsoleUnlocked = devConsoleUnlocked,
+                                            onUnlockDevConsole = { devConsoleUnlocked = true },
                                             onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
                                             onOpenLab = { pushRoute(IgonsoRoute.NetworkLab) },
                                             onOpenDevConsole = { pushRoute(IgonsoRoute.DevConsole) },
@@ -859,6 +863,7 @@ fun IgonsoAppRoot(
                                         controller.submitSearch(tagQuery)
                                         popToMainTab(MainAppTab.EXPLORE)
                                     },
+                                    onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
                                 )
                             }
                         }
@@ -884,6 +889,7 @@ fun IgonsoAppRoot(
                     IgonsoRoute.NetworkLab -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
                         NetworkLabScreen(
                             controller = controller,
+                            showDevConsole = devConsoleUnlocked,
                             onBack = { popRoute() },
                             onOpenWebLogin = { pushRoute(IgonsoRoute.WebLogin) },
                             onOpenDevConsole = { pushRoute(IgonsoRoute.DevConsole) },
