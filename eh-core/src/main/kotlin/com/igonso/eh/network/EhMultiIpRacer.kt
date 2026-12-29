@@ -43,7 +43,7 @@ import kotlin.math.abs
 class EhMultiIpRacer(
     private val transport: EhDualChannelTransport,
     private val coverHedgeDelayMs: Long = 550L,
-    private val controlHedgeDelayMs: Long = 1_100L,
+    private val controlHedgeDelayMs: Long = 1_800L,
 ) {
     private val pinnedClients = ConcurrentHashMap<String, OkHttpClient>()
     // Shared OkHttp Dispatcher across ALL pinned IP & sprite clients (eliminates 8–10 duplicate thread pools!)
@@ -96,7 +96,9 @@ class EhMultiIpRacer(
         val cfg = transport.config
         val host = url.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
         val ips = if (cfg.routingMode == EhRoutingMode.DIRECT_DOH && cfg.useBuiltinHosts) {
-            EhBuiltinHosts.ipsFor(host)?.takeIf { it.size >= 2 && host.endsWith("ehgt.org") }
+            EhBuiltinHosts.ipsFor(host)?.takeIf {
+                it.size >= 2 && (host == "ehgt.org" || host.endsWith(".ehgt.org"))
+            }
         } else null
 
         if (ips == null) {
@@ -244,13 +246,20 @@ class EhMultiIpRacer(
     /**
      * Races idempotent control-plane GET requests (list / detail / s/...) across `e-hentai.org`'s
      * two verified direct IPs whenever the first IP stalls beyond [controlHedgeDelayMs].
+     * Strictly disabled on `exhentai.org` to avoid triggering strict ExHentai anti-flood IP bans.
      */
     suspend fun fetchControlHtmlRaced(
         url: String,
     ): Pair<String, String?> = withContext(Dispatchers.IO) {
         val cfg = transport.config
         val host = url.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
-        val ips = if (cfg.routingMode == EhRoutingMode.DIRECT_DOH && cfg.useBuiltinHosts && cfg.baseUrlOverride.isNullOrBlank()) {
+        val isRaceAllowedHost = host == "e-hentai.org" || host == "www.e-hentai.org"
+        val ips = if (
+            isRaceAllowedHost &&
+            cfg.routingMode == EhRoutingMode.DIRECT_DOH &&
+            cfg.useBuiltinHosts &&
+            cfg.baseUrlOverride.isNullOrBlank()
+        ) {
             EhBuiltinHosts.ipsFor(host)?.takeIf { it.size >= 2 }
         } else null
 
@@ -392,7 +401,9 @@ class EhMultiIpRacer(
             val builder = OkHttpClient.Builder()
                 .dispatcher(sharedDispatcher)
                 .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
-                .cookieJar(transport.cookieJar)
+                .apply {
+                    if (!isCover) cookieJar(transport.cookieJar)
+                }
                 // Only pin IP for hosts that own this IP; delegate cross-host 301/302 redirects to normal DoH DNS!
                 .dns(Dns { lookupHost ->
                     val ipsForLookup = EhBuiltinHosts.ipsFor(lookupHost)
@@ -406,8 +417,13 @@ class EhMultiIpRacer(
                 .eventListenerFactory(
                     transport.diagnostics.createEventListenerFactory(
                         channel = if (isCover) "COVER[$ip]" else "CTRL[$ip]",
-                        dnsTraceLookup = {
-                            EhDnsTrace(it, EhDnsResolutionSource.BUILTIN_HOSTS, listOf(ip))
+                        dnsTraceLookup = { traceHost ->
+                            val ipsForLookup = EhBuiltinHosts.ipsFor(traceHost)
+                            if (ipsForLookup != null && ip in ipsForLookup) {
+                                EhDnsTrace(traceHost, EhDnsResolutionSource.BUILTIN_HOSTS, listOf(ip))
+                            } else {
+                                transport.dohDns.lastTraceFor(traceHost)
+                            }
                         },
                         sniModeLookup = { host ->
                             if (directSslFactory.shouldOmitSni(host)) "SNI-LESS竞速" else "标准TLS"
@@ -497,6 +513,10 @@ class EhMultiIpRacer(
                 }
 
                 override fun onResponse(call: Call, response: Response) {
+                    if (!cont.isActive) {
+                        response.close()
+                        return
+                    }
                     try {
                         val value = response.use(transform)
                         if (cont.isActive) cont.resume(value)

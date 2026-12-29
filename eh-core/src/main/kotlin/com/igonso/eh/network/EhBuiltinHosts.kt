@@ -79,6 +79,7 @@ object EhBuiltinHosts {
     /** Domains eligible for SNI-less direct TLS handshakes when connecting directly without proxy. */
     fun supportsSniLessDirect(hostname: String): Boolean {
         val h = hostname.trim().lowercase()
+        if (h == "upld.e-hentai.org" || h == "upld.exhentai.org") return false
         return h in defaultHostIps ||
             h.endsWith(".e-hentai.org") ||
             h.endsWith(".exhentai.org") ||
@@ -89,6 +90,7 @@ object EhBuiltinHosts {
     /** Exact or suffix match so any `*.ehgt.org` / `*.exhentai.org` subdomain hits the verified pool in 0ms. */
     fun ipsFor(hostname: String): List<String>? {
         val h = hostname.trim().lowercase()
+        if (h == "upld.e-hentai.org" || h == "upld.exhentai.org") return null
         defaultHostIps[h]?.let { return it }
         return when {
             h.endsWith(".ehgt.org") -> ehgtLiveIps

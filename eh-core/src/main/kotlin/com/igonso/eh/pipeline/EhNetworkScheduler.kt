@@ -54,6 +54,10 @@ class EhNetworkScheduler(
         signalWaiters()
     }
 
+    fun notifyPriorityChanged() {
+        signalWaiters()
+    }
+
     fun shouldYieldBackground(hasVisibleRequest: Boolean): Boolean =
         waitingForeground.get() > 0 || (backgroundLimiter == null && hasVisibleRequest)
 

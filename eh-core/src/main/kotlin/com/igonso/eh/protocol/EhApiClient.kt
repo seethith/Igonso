@@ -23,6 +23,7 @@ import com.igonso.eh.network.EhMultiIpRacer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -177,9 +178,8 @@ class EhApiClient(
             addProperty("token", token)
             addProperty("rating", ratingInt)
         }
-        val raw = executePostJson(urlBuilder.apiUrl(), payload.toString())
-        val json = gson.fromJson(raw, JsonObject::class.java)
-            ?: throw EhException("评分响应为空")
+        val (raw, ct) = executePostJson(urlBuilder.apiUrl(), payload.toString())
+        val json = parseApiJsonObject(raw, ct, "评分")
         val apiErr = json.get("error")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
         if (apiErr.isNotBlank()) throw EhException("评分失败：$apiErr")
         val avg = json.get("rating_avg")?.takeIf { !it.isJsonNull }?.asFloat ?: stars
@@ -208,6 +208,11 @@ class EhApiClient(
                 resp.body.string() to resp.header("Content-Type")
             }
             EhHtmlParser.checkBlockingErrors(html, ct ?: "text/html", isExHentai = isExSite())
+            if (html.contains("ipb_login_form", ignoreCase = true) ||
+                html.contains("This page requires you to log on", ignoreCase = true)
+            ) {
+                throw EhException("登录态已失效，请重新登录后再发表评论")
+            }
             val errNotice = Jsoup.parse(html).selectFirst("#cdiv p.br")?.text()?.trim().orEmpty()
             if (errNotice.isNotBlank()) throw EhException("E 站拒绝评论：$errNotice")
             val parsed = EhHtmlParser.parseGalleryDetail(html, gid, token, 0)
@@ -234,9 +239,8 @@ class EhApiClient(
             addProperty("comment_id", commentId)
             addProperty("comment_vote", if (vote >= 0) 1 else -1)
         }
-        val raw = executePostJson(urlBuilder.apiUrl(), payload.toString())
-        val json = gson.fromJson(raw, JsonObject::class.java)
-            ?: throw EhException("投票响应为空")
+        val (raw, ct) = executePostJson(urlBuilder.apiUrl(), payload.toString())
+        val json = parseApiJsonObject(raw, ct, "投票")
         val apiErr = json.get("error")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
         if (apiErr.isNotBlank()) throw EhException("投票失败：$apiErr")
         val score = json.get("comment_score")?.takeIf { !it.isJsonNull }?.asInt ?: 0
@@ -417,9 +421,8 @@ class EhApiClient(
             addProperty("imgkey", ptoken)
             addProperty("showkey", showkey)
         }
-        val bodyText = executePostJson(urlBuilder.apiUrl(), payload.toString())
-        val json = gson.fromJson(bodyText, JsonObject::class.java)
-            ?: throw EhException("showpage JSON 为空")
+        val (bodyText, ct) = executePostJson(urlBuilder.apiUrl(), payload.toString())
+        val json = parseApiJsonObject(bodyText, ct, "showpage")
         val error = json.get("error")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
         if (error.isNotBlank()) {
             if (error.contains("banned", ignoreCase = true)) {
@@ -460,10 +463,9 @@ class EhApiClient(
                 addProperty("method", "gtoken")
                 add("pagelist", pagelist)
             }
-            val raw = executePostJson(urlBuilder.apiUrl(), payload.toString())
-            val root = gson.fromJson(raw, JsonObject::class.java)
-                ?: throw EhException("gtoken 响应为空")
-            val list = root.getAsJsonArray("tokenlist")
+            val (raw, ct) = executePostJson(urlBuilder.apiUrl(), payload.toString())
+            val root = parseApiJsonObject(raw, ct, "gtoken")
+            val list = root.get("tokenlist")?.takeIf { it.isJsonArray }?.asJsonArray
                 ?: throw EhException("未能解析单页所属画廊 Token")
             val first = list.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
                 ?: throw EhException("单页链接对应的画廊不存在")
@@ -478,7 +480,9 @@ class EhApiClient(
         withContext(Dispatchers.IO) {
             if (entries.isEmpty()) return@withContext emptyList()
             val results = mutableListOf<GallerySummary>()
-            for (chunk in entries.chunked(25)) {
+            val chunks = entries.chunked(25)
+            chunks.forEachIndexed { idx, chunk ->
+                if (idx > 0) delay(350L)
                 val gidlist = JsonArray()
                 chunk.forEach { (gid, token) ->
                     gidlist.add(JsonArray().apply {
@@ -491,31 +495,44 @@ class EhApiClient(
                     add("gidlist", gidlist)
                     addProperty("namespace", 1)
                 }
-                val raw = executePostJson(urlBuilder.apiUrl(), payload.toString())
-                val root = gson.fromJson(raw, JsonObject::class.java) ?: continue
-                val gmetadata = root.getAsJsonArray("gmetadata") ?: continue
+                val (raw, ct) = executePostJson(urlBuilder.apiUrl(), payload.toString())
+                val root = parseApiJsonObject(raw, ct, "gdata")
+                val gmetadata = root.get("gmetadata")?.takeIf { it.isJsonArray }?.asJsonArray ?: return@forEachIndexed
                 for (el in gmetadata) {
+                    if (!el.isJsonObject) continue
                     val obj = el.asJsonObject
-                    if (obj.has("error")) continue
-                    val gid = obj.get("gid")?.asLong ?: continue
-                    val token = obj.get("token")?.asString ?: continue
-                    val tags = obj.getAsJsonArray("tags")?.mapNotNull { t ->
+                    if (obj.has("error") && !obj.get("error").isJsonNull) continue
+                    val gid = obj.get("gid")?.takeIf { !it.isJsonNull }?.asLong ?: continue
+                    val token = obj.get("token")?.takeIf { !it.isJsonNull }?.asString ?: continue
+                    val tags = obj.get("tags")?.takeIf { it.isJsonArray }?.asJsonArray?.mapNotNull { t ->
+                        if (t.isJsonNull) return@mapNotNull null
                         val str = t.asString
-                        val idx = str.indexOf(':')
-                        if (idx > 0) GalleryTag(str.substring(0, idx), str.substring(idx + 1))
+                        val colon = str.indexOf(':')
+                        if (colon > 0) GalleryTag(str.substring(0, colon), str.substring(colon + 1))
                         else GalleryTag("", str)
                     }.orEmpty()
                     results += GallerySummary(
                         gid = gid,
                         token = token,
-                        title = org.jsoup.parser.Parser.unescapeEntities(obj.get("title")?.asString.orEmpty(), false),
-                        titleJpn = org.jsoup.parser.Parser.unescapeEntities(obj.get("title_jpn")?.asString.orEmpty(), false),
-                        category = EhCategory.fromLabel(obj.get("category")?.asString.orEmpty()),
-                        coverUrl = obj.get("thumb")?.asString.orEmpty(),
-                        uploader = org.jsoup.parser.Parser.unescapeEntities(obj.get("uploader")?.asString.orEmpty(), false),
-                        posted = obj.get("posted")?.asString.orEmpty(),
-                        rating = obj.get("rating")?.asString?.toFloatOrNull() ?: 0f,
-                        pages = obj.get("filecount")?.asString?.toIntOrNull() ?: 0,
+                        title = org.jsoup.parser.Parser.unescapeEntities(
+                            obj.get("title")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+                            false,
+                        ),
+                        titleJpn = org.jsoup.parser.Parser.unescapeEntities(
+                            obj.get("title_jpn")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+                            false,
+                        ),
+                        category = EhCategory.fromLabel(
+                            obj.get("category")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+                        ),
+                        coverUrl = obj.get("thumb")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+                        uploader = org.jsoup.parser.Parser.unescapeEntities(
+                            obj.get("uploader")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+                            false,
+                        ),
+                        posted = obj.get("posted")?.takeIf { !it.isJsonNull }?.asString.orEmpty(),
+                        rating = obj.get("rating")?.takeIf { !it.isJsonNull }?.asString?.toFloatOrNull() ?: 0f,
+                        pages = obj.get("filecount")?.takeIf { !it.isJsonNull }?.asString?.toIntOrNull() ?: 0,
                         language = tags.firstOrNull { it.namespace == "language" && it.name != "translated" }?.name.orEmpty(),
                         tags = tags,
                     )
@@ -609,6 +626,9 @@ class EhApiClient(
                 needsWebVerification = false,
                 message = errorText.ifBlank { "登录未成功：请检查账号密码，或改用「Cookie 登录」/「官方网页登录」" },
             )
+        } catch (ce: CancellationException) {
+            transport.cookieJar.updateAuthCookie(prevCookie)
+            throw ce
         } catch (e: Exception) {
             transport.cookieJar.updateAuthCookie(prevCookie)
             EhLoginResult(
@@ -635,6 +655,7 @@ class EhApiClient(
                 .build()
             awaitCall(transport.controlClient.newCall(reqEh)).close()
         }
+        val initialIgneous = current.igneous
         // Tri-state: 1 = OK, 0 = Sad Panda / explicit rejection, -1 = transient network error (never wipe valid igneous!)
         suspend fun probeExOnce(): Int {
             return try {
@@ -647,7 +668,11 @@ class EhApiClient(
                     val ct = resp.header("Content-Type").orEmpty()
                     if (ct.startsWith("image/", ignoreCase = true)) return@use 0
                     val body = resp.body.string()
-                    if (resp.isSuccessful && body.length > 500 && !body.contains("Sad Panda", ignoreCase = true)) 1 else 0
+                    val looksLikeRealExPage = resp.isSuccessful &&
+                        !body.contains("Sad Panda", ignoreCase = true) &&
+                        !body.contains("ipb_login_form", ignoreCase = true) &&
+                        (body.contains("id=\"nb\"") || body.contains("class=\"itg") || body.contains("favorites.php"))
+                    if (looksLikeRealExPage) 1 else 0
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -658,14 +683,13 @@ class EhApiClient(
 
         val exStatus = probeExOnce()
         var updated = transport.cookieJar.authCookie
-        if (exStatus == 0 && updated.igneous.isNotBlank()) {
-            // Clear stale/expired igneous and retry once so E-Hentai can re-issue a fresh igneous if eligible
-            val staleIgneous = updated.igneous
+        // Use initialIgneous (not updated.igneous), because EhCookieJar may have just stripped `igneous=mystery`!
+        if (exStatus == 0 && (initialIgneous.isNotBlank() || updated.igneous.isNotBlank())) {
+            val staleIgneous = updated.igneous.ifBlank { initialIgneous }
             transport.cookieJar.updateAuthCookie(updated.copy(igneous = ""))
             val retriedStatus = probeExOnce()
             updated = transport.cookieJar.authCookie
             if (retriedStatus == -1 && updated.igneous.isBlank()) {
-                // Retry hit network error; restore previous igneous instead of wiping it
                 updated = updated.copy(igneous = staleIgneous)
                 transport.cookieJar.updateAuthCookie(updated)
             } else if (retriedStatus == 0 && updated.igneous.isNotBlank()) {
@@ -844,7 +868,8 @@ class EhApiClient(
                 if (!resp.isSuccessful) throw EhHttpException(resp.code)
                 val ct = resp.header("Content-Type").orEmpty()
                 if (ct.isNotBlank() && !ct.startsWith("image/", ignoreCase = true) && !ct.contains("octet-stream", ignoreCase = true)) {
-                    val snippet = runCatching { resp.body.string().take(1200) }.getOrDefault("")
+                    val snippet = runCatching { resp.body.string().take(2048) }.getOrDefault("")
+                    EhHtmlParser.checkBlockingErrors(snippet, ct, isExHentai = isExSite())
                     val plain = runCatching { Jsoup.parse(snippet).text().trim() }.getOrDefault(snippet).take(160)
                     val lower = plain.lowercase()
                     if (lower.contains("gp") || lower.contains("peak hours") || lower.contains("original files") || lower.contains("hath perk")) {
@@ -1044,7 +1069,9 @@ class EhApiClient(
 
         fun labelForRadio(radio: org.jsoup.nodes.Element): String {
             val id = radio.attr("id").trim()
-            val byFor: String? = if (id.isNotBlank()) doc.selectFirst("label[for=$id]")?.text() else null
+            val byFor: String? = if (id.isNotBlank()) {
+                doc.select("label[for]").firstOrNull { it.attr("for") == id }?.text()
+            } else null
             val byParentLabel: String? = radio.parents().firstOrNull { it.tagName().equals("label", true) }?.text()
             val nextEl: org.jsoup.nodes.Element? = radio.nextElementSibling()
             val byNextSibling: String? = nextEl?.takeIf { it.tagName() == "label" || it.tagName() == "span" }?.text()
@@ -1128,7 +1155,7 @@ class EhApiClient(
         }
     }
 
-    private suspend fun executePostJson(url: String, jsonBody: String): String {
+    private suspend fun executePostJson(url: String, jsonBody: String): Pair<String, String?> {
         val req = Request.Builder()
             .url(url)
             .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
@@ -1137,7 +1164,24 @@ class EhApiClient(
             .build()
         awaitCall(transport.controlClient.newCall(req)).use { resp ->
             if (!resp.isSuccessful) throw EhHttpException(resp.code)
-            return resp.body.string()
+            return resp.body.string() to resp.header("Content-Type")
+        }
+    }
+
+    private fun parseApiJsonObject(raw: String, contentType: String?, actionName: String): JsonObject {
+        val trimmed = raw.trimStart()
+        if (trimmed.isEmpty() || !trimmed.startsWith("{")) {
+            EhHtmlParser.checkBlockingErrors(raw, contentType, isExHentai = isExSite())
+            throw EhException("${actionName}接口返回非 JSON 响应：${trimmed.take(120)}")
+        }
+        return try {
+            gson.fromJson(trimmed, JsonObject::class.java)
+                ?: throw EhException("${actionName}响应为空")
+        } catch (e: EhException) {
+            throw e
+        } catch (e: Exception) {
+            EhHtmlParser.checkBlockingErrors(raw, contentType, isExHentai = isExSite())
+            throw EhException("${actionName} JSON 解析失败：${e.message}", e)
         }
     }
 
@@ -1152,7 +1196,9 @@ class EhApiClient(
 
             override fun onResponse(call: Call, response: Response) {
                 if (cont.isActive) {
-                    cont.resume(response)
+                    cont.resume(response) { _, _, _ ->
+                        runCatching { response.close() }
+                    }
                 } else {
                     response.close()
                 }

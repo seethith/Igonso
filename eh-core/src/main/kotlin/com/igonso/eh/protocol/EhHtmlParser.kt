@@ -39,10 +39,25 @@ object EhHtmlParser {
     private val COMMENT_ID_REGEX = Regex("""comment_(\d+)""")
     private val TORRENT_HASH_REGEX = Regex("""/([0-9a-fA-F]{40})\.torrent""")
     private val LOAD_IMAGE_REGEX = Regex("""load_image\(\s*(\d+)\s*,\s*['"]([0-9a-fA-F]+)['"]\s*\)""")
-    private val SPRITE_STYLE_REGEX = Regex(
-        """width:\s*(\d+)px;.*?height:\s*(\d+)px;.*?background:[^;]*url\((['"]?)([^)'"]+)\3\)\s*(-?\d+)(?:px)?\s*(-?\d+)(?:px)?""",
-        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    private val SPRITE_WIDTH_REGEX = Regex("""(?:^|[;\s])width:\s*(\d+)px""", RegexOption.IGNORE_CASE)
+    private val SPRITE_HEIGHT_REGEX = Regex("""(?:^|[;\s])height:\s*(\d+)px""", RegexOption.IGNORE_CASE)
+    private val SPRITE_BG_REGEX = Regex(
+        """background(?:-image)?:\s*[^;]*url\((['"]?)([^)'"]+)\1\)\s*(-?\d+)(?:px)?\s*(-?\d+)(?:px)?""",
+        RegexOption.IGNORE_CASE,
     )
+    private val FAV_BORDER_COLORS = mapOf(
+        "#000" to 0, "#000000" to 0, "rgb(0,0,0)" to 0,
+        "#f00" to 1, "#ff0000" to 1, "rgb(255,0,0)" to 1,
+        "#fa0" to 2, "#ffaa00" to 2, "rgb(255,170,0)" to 2,
+        "#dd0" to 3, "#dddd00" to 3, "rgb(221,221,0)" to 3,
+        "#080" to 4, "#008800" to 4, "rgb(0,136,0)" to 4,
+        "#9f4" to 5, "#99ff44" to 5, "rgb(153,255,68)" to 5,
+        "#4bf" to 6, "#44bbff" to 6, "rgb(68,187,255)" to 6,
+        "#00f" to 7, "#0000ff" to 7, "rgb(0,0,255)" to 7,
+        "#508" to 8, "#550088" to 8, "rgb(85,0,136)" to 8,
+        "#e8e" to 9, "#ee88ee" to 9, "rgb(238,136,238)" to 9,
+    )
+    private val COMMENT_BREAK_SENTINEL = "\uE000IGONSO_BR\uE000"
     private val IMG_DIM_REGEX = Regex("""(\d+)\s*x\s*(\d+)""")
     private val IMAGE_LIMITS_REGEX = Regex(
         """You are currently at\s*<strong>([\d,]+)</strong>\s*towards a limit of\s*<strong>([\d,]+)</strong>""",
@@ -70,7 +85,7 @@ object EhHtmlParser {
                 throw EhIpBannedException(html.trim().take(240))
             }
             if (html.contains("You are opening pages too fast", ignoreCase = true)) {
-                throw EhException("请求过于频繁，请稍候几秒后再试")
+                throw EhRateLimitException()
             }
             if (html.contains("You have exceeded your image viewing limits", ignoreCase = true)) {
                 throw EhQuotaExceededException()
@@ -117,7 +132,9 @@ object EhHtmlParser {
             val uploader = el.selectFirst(".gl4c a, .gl3e a[href*=/uploader/], a[href*=/uploader/]")
                 ?.text()?.trim().orEmpty()
 
-            val posted = el.selectFirst("div[id^=posted_]")?.text()?.trim().orEmpty()
+            val postedEl = el.selectFirst("div[id^=posted_]")
+            val posted = postedEl?.text()?.trim().orEmpty()
+            val favoriteSlot = parseListFavoriteSlot(el, postedEl)
 
             val rating = parseRatingFromElement(el.selectFirst(".ir"))
 
@@ -143,6 +160,7 @@ object EhHtmlParser {
                 pages = pages,
                 language = language,
                 tags = tags,
+                favoriteSlot = favoriteSlot,
             )
         }
 
@@ -208,7 +226,13 @@ object EhHtmlParser {
             val seeds = Regex("""Seeds:\s*(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val peers = Regex("""Peers:\s*(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val downloads = Regex("""Downloads:\s*(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            val uploader = Regex("""Uploader:\s*(\S+)""").find(text)?.groupValues?.get(1).orEmpty()
+            val uploaderCell = table.select("td").firstOrNull { it.text().contains("Uploader:", ignoreCase = true) }?.text()
+            val uploader = uploaderCell
+                ?.substringAfter("Uploader:", "")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: Regex("""Uploader:\s*(.+?)(?=\s+(?:Posted|Size|Seeds|Peers|Downloads|File|Expunged):|$)""")
+                    .find(text)?.groupValues?.get(1)?.trim().orEmpty()
             val hash = TORRENT_HASH_REGEX.find(href)?.groupValues?.get(1).orEmpty()
             result += GalleryTorrent(
                 name = name.ifBlank { "torrent" },
@@ -275,7 +299,7 @@ object EhHtmlParser {
                         }
                     }
                 }
-                k.startsWith("language") -> language = v.substringBefore(" ").trim()
+                k.startsWith("language") -> language = v.split(Regex("[\\s\\u00A0]+")).firstOrNull().orEmpty().trim()
                 k.startsWith("file size") -> fileSize = v
                 k.startsWith("length") -> pages = PAGES_COUNT_REGEX.find(v)?.groupValues?.get(1)?.toIntOrNull() ?: pages
                 k.startsWith("favorited") -> favoriteCount = when {
@@ -443,8 +467,10 @@ object EhHtmlParser {
         val doc = Jsoup.parse(html)
         val imgEl: Element? = doc.selectFirst("#img")
         val imgUrl = imgEl?.attr("src")?.trim().orEmpty()
-        if (imgUrl.isBlank() || imgUrl.contains("509.gif", ignoreCase = true)) {
-            if (imgUrl.contains("509.gif", ignoreCase = true)) throw EhQuotaExceededException()
+        if (imgUrl.contains("509.gif", ignoreCase = true) || imgUrl.contains("509s.gif", ignoreCase = true)) {
+            throw EhQuotaExceededException()
+        }
+        if (imgUrl.isBlank()) {
             throw EhException("无法从单页 HTML 提取图片地址 (gid=$gid, page=$pageIndex)")
         }
         val nl = doc.selectFirst("#loadfail")?.attr("onclick")?.let { NL_REGEX.find(it)?.groupValues?.get(1) }
@@ -507,21 +533,27 @@ object EhHtmlParser {
         if (imgUrl.isBlank()) {
             throw EhException("showpage 响应缺少图片 URL (gid=$gid, page=$pageIndex)")
         }
-        if (imgUrl.contains("509.gif", ignoreCase = true)) {
+        if (imgUrl.contains("509.gif", ignoreCase = true) || imgUrl.contains("509s.gif", ignoreCase = true)) {
             throw EhQuotaExceededException()
         }
         val nl = NL_REGEX.find(i6Html)?.groupValues?.get(1)
         val originUrl = Jsoup.parseBodyFragment(i6Html)
             .selectFirst("a[href*=fullimg]")?.attr("href")?.trim()
 
-        // Extract next page ptoken from showpage `i3` (`load_image(page+1, 'ptoken')` or `/s/...` href)
-        val nextPtoken = LOAD_IMAGE_REGEX.find(i3Html)?.let { m ->
+        // Extract next & prev page ptokens from showpage `i3` (`load_image(page, 'ptoken')` or `/s/...` href)
+        val allLoadImage = LOAD_IMAGE_REGEX.findAll(i3Html).mapNotNull { m ->
             val p = m.groupValues[1].toIntOrNull()
             if (p != null && p != pageIndex) p to m.groupValues[2] else null
-        } ?: SINGLE_PAGE_HREF_REGEX.find(i3Html)?.let { m ->
+        }.toList()
+        val allHrefTokens = SINGLE_PAGE_HREF_REGEX.findAll(i3Html).mapNotNull { m ->
             val p = m.groupValues[3].toIntOrNull()
             if (p != null && p != pageIndex) p to m.groupValues[1] else null
-        }
+        }.toList()
+        val combinedNeighbors = (allLoadImage + allHrefTokens).distinctBy { it.first }
+        val nextPtoken = combinedNeighbors.firstOrNull { it.first == pageIndex + 1 }
+            ?: combinedNeighbors.firstOrNull { it.first > pageIndex }
+        val prevPtoken = combinedNeighbors.firstOrNull { it.first == pageIndex - 1 }
+            ?: combinedNeighbors.firstOrNull { it.first < pageIndex }
 
         return ResolvedPageSource(
             gid = gid,
@@ -535,6 +567,7 @@ object EhHtmlParser {
             height = height,
             resolvedViaShowpageApi = true,
             nextPagePtoken = nextPtoken,
+            prevPagePtoken = prevPtoken,
         )
     }
 
@@ -548,8 +581,8 @@ object EhHtmlParser {
 
     private fun extractCommentTextPreservingBreaks(c6: Element): String {
         val clone = c6.clone()
-        clone.select("br").before("\\n")
-        clone.select("p").after("\\n")
+        clone.select("br").before(COMMENT_BREAK_SENTINEL)
+        clone.select("p").after(COMMENT_BREAK_SENTINEL)
         clone.select("img").forEach { img ->
             val alt = img.attr("alt").trim()
             img.replaceWith(org.jsoup.nodes.TextNode(if (alt.isNotBlank()) "[$alt]" else "[图片]"))
@@ -562,7 +595,7 @@ object EhHtmlParser {
             }
         }
         return clone.text()
-            .replace("\\n", "\n")
+            .replace(COMMENT_BREAK_SENTINEL, "\n")
             .lines()
             .map { it.trim() }
             .joinToString("\n")
@@ -570,14 +603,32 @@ object EhHtmlParser {
             .trim()
     }
 
+    private fun parseListFavoriteSlot(row: Element, postedEl: Element?): Int? {
+        // 1. E-Hentai Extended/Compact/Thumbnail marks favorited items on `div[id^=posted_]` via `border-color`
+        val postedStyle = postedEl?.attr("style").orEmpty().lowercase().replace(" ", "")
+        if (postedStyle.contains("border-color:")) {
+            val color = postedStyle.substringAfter("border-color:").substringBefore(";").trim()
+            FAV_BORDER_COLORS[color]?.let { return it }
+            if (postedEl?.attr("title").orEmpty().isNotBlank()) return 0
+        }
+        // 2. Favorite sprite icon (`div.i[style*=background-position]`)
+        val favIconStyle = row.selectFirst(".glfav .i, .i[style*=background-position]")?.attr("style").orEmpty()
+        if (favIconStyle.isNotBlank()) {
+            val yPos = Regex("""background-position:\s*0(?:px)?\s*-(\d+)px""").find(favIconStyle)
+                ?.groupValues?.get(1)?.toIntOrNull()
+            if (yPos != null) return ((yPos - 2) / 19).coerceIn(0, 9)
+        }
+        return null
+    }
+
     fun parseSpriteRegion(style: String): SpriteRegion? {
         if (style.isBlank()) return null
-        val m = SPRITE_STYLE_REGEX.find(style) ?: return null
-        val w = m.groupValues[1].toIntOrNull() ?: return null
-        val h = m.groupValues[2].toIntOrNull() ?: return null
-        val url = m.groupValues[4].trim()
-        val rawX = m.groupValues[5].toIntOrNull() ?: 0
-        val rawY = m.groupValues[6].toIntOrNull() ?: 0
+        val w = SPRITE_WIDTH_REGEX.find(style)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val h = SPRITE_HEIGHT_REGEX.find(style)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val bg = SPRITE_BG_REGEX.find(style) ?: return null
+        val url = bg.groupValues[2].trim()
+        val rawX = bg.groupValues[3].toIntOrNull() ?: 0
+        val rawY = bg.groupValues[4].toIntOrNull() ?: 0
         if (url.isBlank() || w <= 0 || h <= 0) return null
         return SpriteRegion(
             sheetUrl = url,

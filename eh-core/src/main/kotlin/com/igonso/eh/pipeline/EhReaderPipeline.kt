@@ -6,6 +6,7 @@ import com.igonso.eh.model.ResolvedPageSource
 import com.igonso.eh.protocol.EhApiClient
 import com.igonso.eh.protocol.EhException
 import com.igonso.eh.protocol.EhHttpException
+import com.igonso.eh.protocol.EhIpBannedException
 import com.igonso.eh.protocol.EhOriginGpRequiredException
 import com.igonso.eh.protocol.EhQuotaExceededException
 import kotlinx.coroutines.CancellationException
@@ -107,6 +108,7 @@ class EhReaderPipeline(
     private val imagePrefetchCount: Int = 3,
     private val maxDiskCacheBytes: Long = 256L * 1024L * 1024L,
     private val onPageCachedToDisk: (suspend (gid: Long, pageIndex: Int, file: File) -> Unit)? = null,
+    private val onQuotaOrBanDetected: ((Throwable) -> Unit)? = null,
     private val fetcher: EhBodyStallFetcher = EhBodyStallFetcher(
         clientProvider = { apiClient.transport.hathClient },
     ),
@@ -129,6 +131,8 @@ class EhReaderPipeline(
             val extraSwitches: Int,
             val addedNls: List<String>,
             val triedNodes: Set<String>,
+            val slowAliveCandidate: ResolvedPageSource? = null,
+            val slowAliveRate: Long = -1L,
         ) : DelayedRaceOutcome
     }
 
@@ -147,6 +151,7 @@ class EhReaderPipeline(
     private val inFlight = EhInFlightRegistry<PageKey, EhPageLoadResult>(
         scope = scope,
         visibleTracker = visibleTracker,
+        onPromotedToVisible = { scheduler.notifyPriorityChanged() },
     )
 
     private val galleryIndices = ConcurrentHashMap<Long, GalleryIndexState>()
@@ -157,9 +162,13 @@ class EhReaderPipeline(
     // Cross-click memory so manual "nl 换线重试" remembers previously failed nl tokens & nodes!
     private val pageFailedNls = ConcurrentHashMap<PageKey, MutableSet<String>>()
     private val pageFailedNodes = ConcurrentHashMap<PageKey, MutableSet<String>>()
-    // Session circuit breaker when E-Hentai rejects /fullimg/ due to 0 GP / peak hours.
+    // Session circuit breakers
     @Volatile
     private var originGpCircuitUntilMs: Long = 0L
+    @Volatile
+    private var quotaCircuitUntilMs: Long = 0L
+    @Volatile
+    private var ipBanCircuitUntilMs: Long = 0L
 
     private fun metaMutexFor(key: PageKey): Mutex =
         metaResolveMutexes[(key.hashCode() and 0x7fffffff) % metaResolveMutexes.size]
@@ -168,7 +177,48 @@ class EhReaderPipeline(
         originGpCircuitUntilMs = 0L
     }
 
+    fun resetQuotaAndBanCircuits() {
+        quotaCircuitUntilMs = 0L
+        ipBanCircuitUntilMs = 0L
+    }
+
     fun isOriginGpCircuitOpen(): Boolean = System.currentTimeMillis() < originGpCircuitUntilMs
+
+    fun isQuotaCircuitOpen(): Boolean = System.currentTimeMillis() < quotaCircuitUntilMs
+
+    fun isIpBanCircuitOpen(): Boolean = System.currentTimeMillis() < ipBanCircuitUntilMs
+
+    /** Clears context-bound metadata & cancels in-flight prefetches when site/proxy/account changes. */
+    fun invalidateForContextChange() {
+        cancelAllPrefetch()
+        resolvedMetaCache.clear()
+        pageFailedNls.clear()
+        pageFailedNodes.clear()
+        resetOriginGpCircuit()
+        resetQuotaAndBanCircuits()
+    }
+
+    fun invalidateGalleryMeta(gid: Long) {
+        resolvedMetaCache.keys.removeIf { it.gid == gid }
+        pageFailedNls.keys.removeIf { it.gid == gid }
+        pageFailedNodes.keys.removeIf { it.gid == gid }
+    }
+
+    private fun tripQuotaOrBanCircuit(err: Throwable) {
+        val now = System.currentTimeMillis()
+        when (err) {
+            is EhQuotaExceededException -> {
+                quotaCircuitUntilMs = maxOf(quotaCircuitUntilMs, now + QUOTA_CIRCUIT_MS)
+                cancelAllPrefetch()
+                runCatching { onQuotaOrBanDetected?.invoke(err) }
+            }
+            is EhIpBannedException -> {
+                ipBanCircuitUntilMs = maxOf(ipBanCircuitUntilMs, now + IP_BAN_CIRCUIT_MS)
+                cancelAllPrefetch()
+                runCatching { onQuotaOrBanDetected?.invoke(err) }
+            }
+        }
+    }
 
     fun getSpriteForPage(gid: Long, pageIndex: Int): com.igonso.eh.model.SpriteRegion? =
         galleryIndices[gid]?.tokens?.get(pageIndex)?.sprite
@@ -193,6 +243,7 @@ class EhReaderPipeline(
     }
 
     fun seedGalleryDetail(detail: GalleryDetail) {
+        trimGalleryIndicesIfNeeded()
         val state = galleryIndices.computeIfAbsent(detail.gid) {
             GalleryIndexState(
                 token = detail.token,
@@ -229,7 +280,87 @@ class EhReaderPipeline(
 
     fun getCachedPageFile(gid: Long, pageIndex: Int): File? {
         val file = diskFileFor(gid, pageIndex)
-        return file.takeIf { it.exists() && it.length() > 64L }
+        if (!file.exists() || file.length() <= 64L) return null
+        val now = System.currentTimeMillis()
+        if (now - file.lastModified() > LRU_TOUCH_INTERVAL_MS) {
+            runCatching { file.setLastModified(now) }
+        }
+        return file
+    }
+
+    /**
+     * Explicit user-initiated full-resolution original image download (`/fullimg/`).
+     * Never silently skipped by the background GP circuit breaker so users can inspect exact
+     * GP/login/quota errors and choose when to spend Image Limits / GP.
+     */
+    suspend fun loadOriginPage(
+        gid: Long,
+        galleryToken: String,
+        pageIndex: Int,
+        onStatus: ((String) -> Unit)? = null,
+    ): EhPageLoadResult {
+        if (!apiClient.transport.cookieJar.authCookie.isLoggedIn) {
+            throw EhException("加载官方原图需要先登录 E-Hentai 账号")
+        }
+        val startedNs = System.nanoTime()
+        onStatus?.invoke("正在获取第 $pageIndex 页官方原图链接...")
+        val key = PageKey(gid, pageIndex)
+        var source = ensureResolvedMeta(gid, galleryToken, pageIndex)
+        if (source.originUrl.isNullOrBlank()) {
+            // Re-fetch single-page HTML once in case cached showpage metadata lacked the fullimg link
+            resolvedMetaCache.remove(key)
+            val ptoken = ensurePageToken(gid, galleryToken, pageIndex)
+            source = apiClient.resolvePageSource(gid, ptoken, pageIndex, nlChain = listOf(""))
+            putCachedMeta(key, source)
+        }
+        val originUrl = source.originUrl?.takeIf { it.isNotBlank() }
+            ?: throw EhException("该页无独立原图链接（当前已是原图或画廊未提供原图）")
+
+        onStatus?.invoke("正在下载官方原图 (可能消耗较多配额)...")
+        val tmpFile = File(cacheDir, "tmp_manual_origin_${gid}_${pageIndex}_${UUID.randomUUID()}.part")
+        return try {
+            val referer = apiClient.urlBuilder.singlePageUrl(gid, source.ptoken, pageIndex)
+            val bytesWritten = withTimeout(45_000L) {
+                apiClient.fetchOriginImageToFile(originUrl, referer, tmpFile)
+            }
+            val target = diskFileFor(gid, pageIndex)
+            target.parentFile?.mkdirs()
+            if (!tmpFile.renameTo(target)) {
+                tmpFile.copyTo(target, overwrite = true)
+                tmpFile.delete()
+            }
+            maybeTrimDiskCache()
+            pageFailedNls.remove(key)
+            pageFailedNodes.remove(key)
+            EhPageLoadResult(
+                gid = gid,
+                pageIndex = pageIndex,
+                file = target,
+                bytes = bytesWritten,
+                totalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs),
+                metaMs = 0L,
+                ttfbMs = 0L,
+                bodyMs = 0L,
+                hathNode = "e-hentai-origin-full",
+                nlSwitchCount = 0,
+                resolvedViaShowpage = false,
+                fromDiskCache = false,
+                width = source.width,
+                height = source.height,
+            )
+        } catch (quota: EhQuotaExceededException) {
+            tmpFile.delete()
+            quota509Errors.incrementAndGet()
+            tripQuotaOrBanCircuit(quota)
+            throw quota
+        } catch (ban: EhIpBannedException) {
+            tmpFile.delete()
+            tripQuotaOrBanCircuit(ban)
+            throw ban
+        } catch (t: Throwable) {
+            tmpFile.delete()
+            throw t
+        }
     }
 
     suspend fun loadVisiblePage(
@@ -299,16 +430,17 @@ class EhReaderPipeline(
         return destFile.length()
     }
 
-    fun prewarmFromDetail(detail: GalleryDetail) {
+    fun prewarmFromDetail(detail: GalleryDetail, prefetchFirstPageImage: Boolean = false) {
         seedGalleryDetail(detail)
         val total = detail.pages.coerceAtLeast(detail.pageTokens.size)
         if (total <= 0) return
+        if (isQuotaCircuitOpen() || isIpBanCircuitOpen()) return
         scope.launch {
             val metaEnd = minOf(3, total)
             for (p in 1..metaEnd) {
                 runCatching { ensureResolvedMeta(detail.gid, detail.token, p) }
             }
-            if (getCachedPageFile(detail.gid, 1) == null) {
+            if (prefetchFirstPageImage && getCachedPageFile(detail.gid, 1) == null) {
                 runCatching {
                     val res = loadPage(detail.gid, detail.token, 1, EhRequestPriority.PREFETCH, false, null)
                     onPageCachedToDisk?.invoke(detail.gid, 1, res.file)
@@ -329,6 +461,7 @@ class EhReaderPipeline(
         inFlight.cancelPrefetchMatching { key ->
             key.gid != gid || key.pageIndex !in keepRange
         }
+        if (isQuotaCircuitOpen() || isIpBanCircuitOpen()) return
 
         val metaEnd = (currentPage + metaLookaheadCount).coerceAtMost(totalPages)
         metaLookaheadJob?.cancel()
@@ -492,12 +625,18 @@ class EhReaderPipeline(
             }
         }
 
+        if (priority == EhRequestPriority.PREFETCH) {
+            if (isQuotaCircuitOpen()) throw EhQuotaExceededException()
+            if (isIpBanCircuitOpen()) throw EhIpBannedException("IP 临时封禁冷却中，已暂停后台请求")
+        }
+
         val key = PageKey(gid, pageIndex)
         return inFlight.request(
             key = key,
             priority = priority,
             onStatus = onStatus,
             protectedFromPrefetchCancel = protectedFromPrefetchCancel,
+            bypassExisting = forceReloadWithNl,
         ) { handle ->
             val startedNs = System.nanoTime()
             if (!forceReloadWithNl) {
@@ -526,7 +665,16 @@ class EhReaderPipeline(
             if (forceReloadWithNl) {
                 resolvedMetaCache.remove(key)
             }
-            var source = ensureResolvedMeta(gid, galleryToken, pageIndex)
+            var source = try {
+                ensureResolvedMeta(gid, galleryToken, pageIndex)
+            } catch (quota: EhQuotaExceededException) {
+                quota509Errors.incrementAndGet()
+                tripQuotaOrBanCircuit(quota)
+                throw quota
+            } catch (ban: EhIpBannedException) {
+                tripQuotaOrBanCircuit(ban)
+                throw ban
+            }
             val metaMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - metaStartNs)
             if (source.resolvedViaShowpageApi) showpageHits.incrementAndGet() else htmlFallbacks.incrementAndGet()
 
@@ -709,11 +857,16 @@ class EhReaderPipeline(
                                 lastError = outcome.error
                                 if (outcome.error is EhQuotaExceededException) {
                                     quota509Errors.incrementAndGet()
+                                    tripQuotaOrBanCircuit(outcome.error)
                                     throw outcome.error
                                 }
-                                if (outcome.error is EhHathBodyStallException && outcome.error.observedBytesPerSec > bestSlowAliveRate) {
-                                    bestSlowAliveRate = outcome.error.observedBytesPerSec
-                                    bestSlowAliveSource = source
+                                if (outcome.error is EhIpBannedException) {
+                                    tripQuotaOrBanCircuit(outcome.error)
+                                    throw outcome.error
+                                }
+                                if (outcome.slowAliveCandidate != null && outcome.slowAliveRate > bestSlowAliveRate) {
+                                    bestSlowAliveRate = outcome.slowAliveRate
+                                    bestSlowAliveSource = outcome.slowAliveCandidate
                                 }
                                 val nextNl = source.reloadNl
                                 val maxNow = if (handle.isVisible) maxNetworkRetries else minOf(2, maxNetworkRetries)
@@ -799,7 +952,11 @@ class EhReaderPipeline(
                 } catch (quota: EhQuotaExceededException) {
                     quota509Errors.incrementAndGet()
                     apiClient.transport.hathHealth.recordFailure(source.imageUrl, isQuota509 = true, reloadNl = source.reloadNl)
+                    tripQuotaOrBanCircuit(quota)
                     throw quota
+                } catch (ban: EhIpBannedException) {
+                    tripQuotaOrBanCircuit(ban)
+                    throw ban
                 } catch (stall: EhHathBodyStallException) {
                     lastError = stall
                     networkAttempts++
@@ -1079,111 +1236,143 @@ class EhReaderPipeline(
         baseTriedNodes: Set<String>,
         handle: EhLoadHandle,
         onStatus: ((String) -> Unit)?,
-    ): DelayedRaceOutcome = supervisorScope {
-        val primaryTask = async {
+    ): DelayedRaceOutcome {
+        val primaryBytes = AtomicLong(0L)
+        val primaryContentLen = AtomicLong(-1L)
+        val primaryElapsed = AtomicLong(0L)
+        val primaryTask = scope.async {
             try {
-                Result.success(downloadSingle(primarySource, gid, pageIndex, handle, attemptIndex = 0))
+                Result.success(
+                    downloadSingle(
+                        source = primarySource,
+                        gid = gid,
+                        pageIndex = pageIndex,
+                        handle = handle,
+                        attemptIndex = 0,
+                        onBodyProgress = { bytes, total, elapsed ->
+                            primaryBytes.set(bytes)
+                            primaryContentLen.set(total)
+                            primaryElapsed.set(elapsed)
+                        },
+                    )
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 Result.failure(t)
             }
         }
-        val early = withTimeoutOrNull(visibleDelayedRaceMs) { primaryTask.await() }
-        if (early != null) {
-            if (early.isSuccess) {
-                return@supervisorScope DelayedRaceOutcome.Winner(
-                    file = early.getOrThrow(),
-                    source = primarySource,
-                    extraSwitches = 0,
-                    addedNls = emptyList(),
-                    triedNodes = emptySet(),
-                )
-            }
-            throw checkNotNull(early.exceptionOrNull())
-        }
-
-        val primaryNl = primarySource.reloadNl
-        if (primaryNl.isNullOrBlank()) {
-            val res = primaryTask.await()
-            if (res.isSuccess) {
-                return@supervisorScope DelayedRaceOutcome.Winner(
-                    file = res.getOrThrow(),
-                    source = primarySource,
-                    extraSwitches = 0,
-                    addedNls = emptyList(),
-                    triedNodes = emptySet(),
-                )
-            }
-            throw checkNotNull(res.exceptionOrNull())
-        }
-
-        delayedRacesTriggered.incrementAndGet()
-        onStatus?.invoke("节点较慢 (>2.2s)，正在并发抢跑备用节点...")
-        val localNls = java.util.Collections.synchronizedSet(LinkedHashSet<String>(baseNlSnapshot))
-        val localTried = ConcurrentHashMap.newKeySet<String>().apply { addAll(baseTriedNodes) }
-        val raceSwitches = AtomicInteger(0)
-        val secondarySourceRef = AtomicReference<ResolvedPageSource?>(null)
-
-        fun recordRaceError(src: ResolvedPageSource, err: Throwable?) {
-            val nodeKey = apiClient.transport.hathHealth.nodeKeyFor(src.imageUrl)
-            when (err) {
-                is EhHathBodyStallException -> {
-                    apiClient.transport.hathHealth.recordBodyStall(src.imageUrl, err.observedBytesPerSec, reloadNl = src.reloadNl)
-                }
-                is EhQuotaExceededException -> {
-                    apiClient.transport.hathHealth.recordFailure(src.imageUrl, isQuota509 = true, reloadNl = src.reloadNl)
-                }
-                else -> {
-                    apiClient.transport.hathHealth.recordFailure(src.imageUrl, isQuota509 = false, reloadNl = src.reloadNl)
-                }
-            }
-            rememberPageFailure(key, nodeKey, src.reloadNl)
-        }
-
-        val secondaryTask: Deferred<Result<EhDownloadedFile>> = async {
-            try {
-                localNls.add(primaryNl)
-                val nlSnap0 = synchronized(localNls) { localNls.toList() }
-                var alt = switchHathNodeViaNl(gid, galleryToken, primarySource, nlSnap0)
-                raceSwitches.incrementAndGet()
-                var skips = 0
-                while (skips < 4) {
-                    val altKey = apiClient.transport.hathHealth.nodeKeyFor(alt.imageUrl)
-                    val altNl = alt.reloadNl
-                    val bad = altKey in localTried || apiClient.transport.hathHealth.isCooledDown(alt.imageUrl, altNl)
-                    if (!bad || altNl.isNullOrBlank() || !localNls.add(altNl)) break
-                    localTried.add(altKey)
-                    val nlSnap = synchronized(localNls) { localNls.toList() }
-                    alt = switchHathNodeViaNl(gid, galleryToken, alt, nlSnap)
-                    raceSwitches.incrementAndGet()
-                    skips++
-                }
-                localTried.add(apiClient.transport.hathHealth.nodeKeyFor(alt.imageUrl))
-                secondarySourceRef.set(alt)
-                Result.success(downloadSingle(alt, gid, pageIndex, handle, attemptIndex = 1, isRescueRace = true))
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                Result.failure(t)
-            }
-        }
-
+        var secondaryTask: Deferred<Result<EhDownloadedFile>>? = null
         var winnerFile: File? = null
         try {
+            val early = withTimeoutOrNull(visibleDelayedRaceMs) { primaryTask.await() }
+            if (early != null) {
+                if (early.isSuccess) {
+                    val win = early.getOrThrow()
+                    winnerFile = win.file
+                    return DelayedRaceOutcome.Winner(
+                        file = win,
+                        source = primarySource,
+                        extraSwitches = 0,
+                        addedNls = emptyList(),
+                        triedNodes = emptySet(),
+                    )
+                }
+                throw checkNotNull(early.exceptionOrNull())
+            }
+
+            // Quota guard: if primary is actively streaming fast (>= 256 KB/s) or already >= 50% done
+            // on a large PNG, let it finish instead of burning a second Image Limits hit!
+            val pBytes = primaryBytes.get()
+            val pTotal = primaryContentLen.get()
+            val pElapsed = primaryElapsed.get().coerceAtLeast(1L)
+            val pRate = (pBytes * 1_000L) / pElapsed
+            val primaryHealthyStreaming = pBytes > 0L && (
+                pRate >= HEALTHY_STREAM_SKIP_RACE_BPS ||
+                    (pTotal > 0L && pBytes * 2L >= pTotal)
+                )
+            val primaryNl = primarySource.reloadNl
+            if (primaryNl.isNullOrBlank() || primaryHealthyStreaming) {
+                val res = primaryTask.await()
+                if (res.isSuccess) {
+                    val win = res.getOrThrow()
+                    winnerFile = win.file
+                    return DelayedRaceOutcome.Winner(
+                        file = win,
+                        source = primarySource,
+                        extraSwitches = 0,
+                        addedNls = emptyList(),
+                        triedNodes = emptySet(),
+                    )
+                }
+                throw checkNotNull(res.exceptionOrNull())
+            }
+
+            delayedRacesTriggered.incrementAndGet()
+            onStatus?.invoke("节点较慢 (>2.2s)，正在并发抢跑备用节点...")
+            val localNls = java.util.Collections.synchronizedSet(LinkedHashSet<String>(baseNlSnapshot))
+            val localTried = ConcurrentHashMap.newKeySet<String>().apply { addAll(baseTriedNodes) }
+            val raceSwitches = AtomicInteger(0)
+            val secondarySourceRef = AtomicReference<ResolvedPageSource?>(null)
+
+            fun recordRaceError(src: ResolvedPageSource, err: Throwable?) {
+                val nodeKey = apiClient.transport.hathHealth.nodeKeyFor(src.imageUrl)
+                when (err) {
+                    is EhHathBodyStallException -> {
+                        apiClient.transport.hathHealth.recordBodyStall(src.imageUrl, err.observedBytesPerSec, reloadNl = src.reloadNl)
+                    }
+                    is EhQuotaExceededException -> {
+                        apiClient.transport.hathHealth.recordFailure(src.imageUrl, isQuota509 = true, reloadNl = src.reloadNl)
+                    }
+                    else -> {
+                        apiClient.transport.hathHealth.recordFailure(src.imageUrl, isQuota509 = false, reloadNl = src.reloadNl)
+                    }
+                }
+                rememberPageFailure(key, nodeKey, src.reloadNl)
+            }
+
+            val secTask: Deferred<Result<EhDownloadedFile>> = scope.async {
+                try {
+                    localNls.add(primaryNl)
+                    val nlSnap0 = synchronized(localNls) { localNls.toList() }
+                    var alt = switchHathNodeViaNl(gid, galleryToken, primarySource, nlSnap0)
+                    raceSwitches.incrementAndGet()
+                    var skips = 0
+                    while (skips < 4) {
+                        val altKey = apiClient.transport.hathHealth.nodeKeyFor(alt.imageUrl)
+                        val altNl = alt.reloadNl
+                        val bad = altKey in localTried || apiClient.transport.hathHealth.isCooledDown(alt.imageUrl, altNl)
+                        if (!bad || altNl.isNullOrBlank() || !localNls.add(altNl)) break
+                        localTried.add(altKey)
+                        val nlSnap = synchronized(localNls) { localNls.toList() }
+                        alt = switchHathNodeViaNl(gid, galleryToken, alt, nlSnap)
+                        raceSwitches.incrementAndGet()
+                        skips++
+                    }
+                    localTried.add(apiClient.transport.hathHealth.nodeKeyFor(alt.imageUrl))
+                    secondarySourceRef.set(alt)
+                    Result.success(downloadSingle(alt, gid, pageIndex, handle, attemptIndex = 1, isRescueRace = true))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+            }
+            secondaryTask = secTask
+
             val (firstResult, isPrimaryWinner, otherTask) =
                 select<Triple<Result<EhDownloadedFile>, Boolean, Deferred<Result<EhDownloadedFile>>>> {
-                    primaryTask.onAwait { Triple(it, true, secondaryTask) }
-                    secondaryTask.onAwait { Triple(it, false, primaryTask) }
+                    primaryTask.onAwait { Triple(it, true, secTask) }
+                    secTask.onAwait { Triple(it, false, primaryTask) }
                 }
 
             if (firstResult.isSuccess) {
                 val win = firstResult.getOrThrow()
                 winnerFile = win.file
-                // Cancel loser WITHOUT blocking the winner on loserTask.await()!
+                // Truly non-blocking loser cleanup (tasks are owned by pipeline scope, not inner supervisorScope!)
                 cancelLoserAsync(otherTask, winnerFile)
                 val winSrc = if (isPrimaryWinner) primarySource else (secondarySourceRef.get() ?: primarySource)
-                return@supervisorScope DelayedRaceOutcome.Winner(
+                return DelayedRaceOutcome.Winner(
                     file = win,
                     source = winSrc,
                     extraSwitches = raceSwitches.get(),
@@ -1192,10 +1381,13 @@ class EhReaderPipeline(
                 )
             }
 
+            val firstErr = firstResult.exceptionOrNull()
+            val primaryErr: Throwable?
+            val secondaryErr: Throwable?
             if (isPrimaryWinner) {
-                recordRaceError(primarySource, firstResult.exceptionOrNull())
+                recordRaceError(primarySource, firstErr)
             } else {
-                secondarySourceRef.get()?.let { sec -> recordRaceError(sec, firstResult.exceptionOrNull()) }
+                secondarySourceRef.get()?.let { sec -> recordRaceError(sec, firstErr) }
             }
 
             val secondResult = otherTask.await()
@@ -1203,7 +1395,7 @@ class EhReaderPipeline(
                 val win = secondResult.getOrThrow()
                 winnerFile = win.file
                 val winSrc = if (!isPrimaryWinner) primarySource else (secondarySourceRef.get() ?: primarySource)
-                return@supervisorScope DelayedRaceOutcome.Winner(
+                return DelayedRaceOutcome.Winner(
                     file = win,
                     source = winSrc,
                     extraSwitches = raceSwitches.get(),
@@ -1212,22 +1404,42 @@ class EhReaderPipeline(
                 )
             }
 
+            val secondErr = secondResult.exceptionOrNull()
             if (!isPrimaryWinner) {
-                recordRaceError(primarySource, secondResult.exceptionOrNull())
+                recordRaceError(primarySource, secondErr)
+                primaryErr = secondErr
+                secondaryErr = firstErr
             } else {
-                secondarySourceRef.get()?.let { sec -> recordRaceError(sec, secondResult.exceptionOrNull()) }
+                secondarySourceRef.get()?.let { sec -> recordRaceError(sec, secondErr) }
+                primaryErr = firstErr
+                secondaryErr = secondErr
             }
-            val err = checkNotNull(secondResult.exceptionOrNull() ?: firstResult.exceptionOrNull())
-            return@supervisorScope DelayedRaceOutcome.BothFailed(
+
+            val secSrc = secondarySourceRef.get()
+            var slowCand: ResolvedPageSource? = null
+            var slowRate = -1L
+            if (primaryErr is EhHathBodyStallException && primaryErr.observedBytesPerSec > slowRate) {
+                slowCand = primarySource
+                slowRate = primaryErr.observedBytesPerSec
+            }
+            if (secSrc != null && secondaryErr is EhHathBodyStallException && secondaryErr.observedBytesPerSec > slowRate) {
+                slowCand = secSrc
+                slowRate = secondaryErr.observedBytesPerSec
+            }
+
+            val err = checkNotNull(secondErr ?: firstErr)
+            return DelayedRaceOutcome.BothFailed(
                 error = err,
-                latestSource = secondarySourceRef.get() ?: primarySource,
+                latestSource = secSrc ?: primarySource,
                 extraSwitches = raceSwitches.get(),
                 addedNls = synchronized(localNls) { localNls.toList() },
                 triedNodes = localTried.toSet(),
+                slowAliveCandidate = slowCand,
+                slowAliveRate = slowRate,
             )
         } finally {
             cancelLoserAsync(primaryTask, winnerFile)
-            cancelLoserAsync(secondaryTask, winnerFile)
+            secondaryTask?.let { cancelLoserAsync(it, winnerFile) }
         }
     }
 
@@ -1255,6 +1467,7 @@ class EhReaderPipeline(
         attemptIndex: Int,
         disableBodyStall: Boolean = false,
         isRescueRace: Boolean = false,
+        onBodyProgress: ((bytesRead: Long, contentLength: Long, elapsedMs: Long) -> Unit)? = null,
     ): EhDownloadedFile {
         val referer = apiClient.urlBuilder.singlePageUrl(gid, source.ptoken, pageIndex)
         val isOfficialFallbackEdge = source.reloadNl?.startsWith("NZE-", ignoreCase = true) == true
@@ -1273,6 +1486,7 @@ class EhReaderPipeline(
             attemptIndex = attemptIndex,
             relaxWatchdogs = isOfficialFallbackEdge || attemptIndex >= 2 || disableBodyStall,
             disableBodyStall = disableBodyStall,
+            onBodyProgress = onBodyProgress,
         )
     }
 
@@ -1290,7 +1504,7 @@ class EhReaderPipeline(
             nlChain = nlChain,
         )
         harvestNeighborPtokens(gid, galleryToken, refreshed)
-        resolvedMetaCache[PageKey(gid, current.pageIndex)] = CachedMeta(refreshed, System.currentTimeMillis())
+        putCachedMeta(PageKey(gid, current.pageIndex), refreshed)
         return refreshed
     }
 
@@ -1307,8 +1521,30 @@ class EhReaderPipeline(
             val ptoken = ensurePageToken(gid, galleryToken, pageIndex)
             val resolved = apiClient.resolvePageSource(gid, ptoken, pageIndex, nlChain = emptyList())
             harvestNeighborPtokens(gid, galleryToken, resolved)
-            resolvedMetaCache[key] = CachedMeta(resolved, System.currentTimeMillis())
+            putCachedMeta(key, resolved)
             resolved
+        }
+    }
+
+    private fun putCachedMeta(key: PageKey, source: ResolvedPageSource) {
+        val now = System.currentTimeMillis()
+        if (resolvedMetaCache.size >= MAX_RESOLVED_META_ENTRIES) {
+            resolvedMetaCache.entries.removeIf { now - it.value.cachedAtMs > META_KEYSTAMP_TTL_MS }
+            if (resolvedMetaCache.size >= MAX_RESOLVED_META_ENTRIES) {
+                val oldest = resolvedMetaCache.entries
+                    .sortedBy { it.value.cachedAtMs }
+                    .take((resolvedMetaCache.size - MAX_RESOLVED_META_ENTRIES / 2).coerceAtLeast(1))
+                    .map { it.key }
+                oldest.forEach { resolvedMetaCache.remove(it) }
+            }
+        }
+        resolvedMetaCache[key] = CachedMeta(source, now)
+    }
+
+    private fun trimGalleryIndicesIfNeeded() {
+        if (galleryIndices.size >= MAX_GALLERY_INDICES) {
+            val victims = galleryIndices.keys.take((galleryIndices.size - MAX_GALLERY_INDICES / 2).coerceAtLeast(1))
+            victims.forEach { galleryIndices.remove(it) }
         }
     }
 
@@ -1322,6 +1558,12 @@ class EhReaderPipeline(
     }
 
     private fun rememberPageFailure(key: PageKey, nodeKey: String, nl: String?) {
+        if (pageFailedNodes.size >= MAX_FAILED_TRACK_ENTRIES && !pageFailedNodes.containsKey(key)) {
+            pageFailedNodes.keys.take(MAX_FAILED_TRACK_ENTRIES / 4).forEach { pageFailedNodes.remove(it) }
+        }
+        if (pageFailedNls.size >= MAX_FAILED_TRACK_ENTRIES && !pageFailedNls.containsKey(key)) {
+            pageFailedNls.keys.take(MAX_FAILED_TRACK_ENTRIES / 4).forEach { pageFailedNls.remove(it) }
+        }
         pageFailedNodes.computeIfAbsent(key) { ConcurrentHashMap.newKeySet() }.add(nodeKey)
         if (!nl.isNullOrBlank()) {
             pageFailedNls.computeIfAbsent(key) { ConcurrentHashMap.newKeySet() }.add(nl)
@@ -1414,5 +1656,12 @@ class EhReaderPipeline(
         // E-Hentai H@H keystamps expire after ~10–15 minutes; evict cached metadata at 8m to prevent 404s.
         private const val META_KEYSTAMP_TTL_MS = 8L * 60L * 1_000L
         private const val ORIGIN_GP_CIRCUIT_MS = 30L * 60L * 1_000L
+        private const val QUOTA_CIRCUIT_MS = 5L * 60L * 1_000L
+        private const val IP_BAN_CIRCUIT_MS = 5L * 60L * 1_000L
+        private const val HEALTHY_STREAM_SKIP_RACE_BPS = 256L * 1024L
+        private const val LRU_TOUCH_INTERVAL_MS = 60_000L
+        private const val MAX_GALLERY_INDICES = 64
+        private const val MAX_RESOLVED_META_ENTRIES = 512
+        private const val MAX_FAILED_TRACK_ENTRIES = 256
     }
 }

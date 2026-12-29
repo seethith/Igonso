@@ -63,7 +63,7 @@ class EhTagTranslator {
     fun lookupTag(namespace: String, rawName: String): EhTagSuggestion? {
         val ns = namespace.lowercase()
         val raw = rawName.lowercase()
-        return (entries["$ns:$raw"] ?: entries["*:$raw"])?.suggestion
+        return entries["$ns:$raw"]?.suggestion
     }
 
     fun translateTag(namespace: String, rawName: String): String =
@@ -74,39 +74,59 @@ class EhTagTranslator {
 
     /** Loads official EhTagTranslation `db.text.json` format (`data: [{namespace, data: {tag: {name, intro}}}]`). */
     fun loadEhTagDatabaseJson(reader: Reader, gson: Gson = Gson()): Int {
-        val root = gson.fromJson(reader, JsonObject::class.java) ?: return 0
-        val dataArray = root.getAsJsonArray("data") ?: return 0
+        val root = runCatching { gson.fromJson(reader, JsonObject::class.java) }.getOrNull() ?: return 0
+        val dataEl = root.get("data")?.takeIf { it.isJsonArray } ?: return 0
+        val dataArray = dataEl.asJsonArray
         var loaded = 0
-        for (nsEl in dataArray) {
-            val nsObj = nsEl.asJsonObject
-            val ns = nsObj.get("namespace")?.asString?.lowercase() ?: continue
-            if (ns == "rows") continue
-            val tagMap = nsObj.getAsJsonObject("data") ?: continue
-            for ((rawTag, valueEl) in tagMap.entrySet()) {
-                val obj = valueEl.asJsonObject
-                val zh = obj.get("name")?.asString?.trim().orEmpty()
-                if (zh.isBlank()) continue
-                val intro = obj.get("intro")?.asString?.trim().orEmpty()
-                put(ns, rawTag, zh, intro)
-                loaded++
+        try {
+            for (nsEl in dataArray) {
+                if (!nsEl.isJsonObject) continue
+                val nsObj = nsEl.asJsonObject
+                val ns = nsObj.get("namespace")?.takeIf { !it.isJsonNull }?.asString?.lowercase() ?: continue
+                if (ns == "rows") continue
+                val tagMap = nsObj.get("data")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                for ((rawTag, valueEl) in tagMap.entrySet()) {
+                    if (!valueEl.isJsonObject) continue
+                    val obj = valueEl.asJsonObject
+                    val zh = obj.get("name")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    if (zh.isBlank()) continue
+                    val intro = obj.get("intro")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    put(ns, rawTag, zh, intro)
+                    loaded++
+                }
             }
+        } finally {
+            if (loaded > 0) rebuildSearchSnapshot()
         }
-        if (loaded > 0) rebuildSearchSnapshot()
         return loaded
     }
 
     /**
-     * Full-scan bilingual search over precomputed lowercase index (60k entries in ~2ms on Default dispatcher).
-     * Ranks exact matches > prefix matches > substring matches, preferring core namespaces & concise tags
-     * instead of truncating early on arbitrary hash order!
+     * Full-scan bilingual search over precomputed lowercase index with bounded top-K selection
+     * (avoids sorting tens of thousands of matches on 1-character queries!).
      */
     fun suggest(query: String, limit: Int = 12): List<EhTagSuggestion> {
         val q = query.trim().removePrefix("-").lowercase()
-        if (q.isEmpty()) return emptyList()
+        if (q.isEmpty() || limit <= 0) return emptyList()
         val snapshot = searchSnapshot
+        val rankComparator = compareBy<EhTagSuggestion>(
+            { namespaceRank(it.namespace) },
+            { it.rawName.length },
+            { it.rawName },
+        )
         val exact = ArrayList<EhTagSuggestion>(8)
-        val prefix = ArrayList<EhTagSuggestion>(32)
-        val contains = ArrayList<EhTagSuggestion>(32)
+        val prefixHeap = java.util.PriorityQueue(limit + 1, rankComparator.reversed())
+        val containsHeap = java.util.PriorityQueue(limit + 1, rankComparator.reversed())
+
+        fun offerBounded(heap: java.util.PriorityQueue<EhTagSuggestion>, item: EhTagSuggestion) {
+            if (heap.size < limit) {
+                heap.offer(item)
+            } else if (rankComparator.compare(item, heap.peek()) < 0) {
+                heap.poll()
+                heap.offer(item)
+            }
+        }
+
         for (i in snapshot.indices) {
             val idx = snapshot[i]
             when {
@@ -114,24 +134,37 @@ class EhTagTranslator {
                     exact.add(idx.suggestion)
                 }
                 idx.rawLower.startsWith(q) || idx.zhLower.startsWith(q) || idx.fullLower.startsWith(q) -> {
-                    prefix.add(idx.suggestion)
+                    offerBounded(prefixHeap, idx.suggestion)
                 }
-                idx.rawLower.contains(q) || idx.zhLower.contains(q) -> {
-                    contains.add(idx.suggestion)
+                exact.size + prefixHeap.size < limit &&
+                    (idx.rawLower.contains(q) || idx.zhLower.contains(q)) -> {
+                    offerBounded(containsHeap, idx.suggestion)
                 }
             }
         }
-        val rankComparator = compareBy<EhTagSuggestion>(
-            { namespaceRank(it.namespace) },
-            { it.rawName.length },
-        )
-        val ordered = ArrayList<EhTagSuggestion>(limit + 4)
-        ordered.addAll(exact.sortedWith(rankComparator))
-        if (ordered.size < limit) ordered.addAll(prefix.sortedWith(rankComparator))
-        if (ordered.size < limit) ordered.addAll(contains.sortedWith(rankComparator))
+        val ordered = ArrayList<EhTagSuggestion>(limit)
+        if (exact.isNotEmpty()) {
+            exact.sortWith(rankComparator)
+            for (item in exact) {
+                if (ordered.size >= limit) return ordered
+                ordered.add(item)
+            }
+        }
+        if (ordered.size < limit && prefixHeap.isNotEmpty()) {
+            val sortedPrefix = prefixHeap.toList().sortedWith(rankComparator)
+            for (item in sortedPrefix) {
+                if (ordered.size >= limit) return ordered
+                ordered.add(item)
+            }
+        }
+        if (ordered.size < limit && containsHeap.isNotEmpty()) {
+            val sortedContains = containsHeap.toList().sortedWith(rankComparator)
+            for (item in sortedContains) {
+                if (ordered.size >= limit) return ordered
+                ordered.add(item)
+            }
+        }
         return ordered
-            .distinctBy { "${it.namespace}:${it.rawName}" }
-            .take(limit)
     }
 
     private fun namespaceRank(ns: String): Int = when (ns) {

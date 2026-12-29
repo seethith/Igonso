@@ -3,7 +3,7 @@ package com.igonso.eh.tags
 import com.igonso.eh.model.GalleryComment
 
 /**
- * Hitonsee-inspired local comment keyword filter:
+ * Local comment keyword filter:
  * Hides spam/ad/toxic comments by case-insensitive substring matching on comment body only
  * (never filters uploader pinned notes or matches author usernames).
  */

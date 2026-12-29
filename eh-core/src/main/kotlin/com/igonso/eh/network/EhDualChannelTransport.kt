@@ -5,6 +5,7 @@ import com.igonso.eh.model.EhProxyType
 import com.igonso.eh.model.EhRoutingMode
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.net.Proxy
@@ -44,7 +45,9 @@ class EhDualChannelTransport(
         useBuiltinHostsProvider = {
             config.useBuiltinHosts && config.routingMode == EhRoutingMode.DIRECT_DOH
         },
-        customHostsProvider = { config.customHostIps },
+        customHostsProvider = {
+            if (config.routingMode == EhRoutingMode.DIRECT_DOH) config.customHostIps else emptyMap()
+        },
         ipRanker = ipRanker,
     )
 
@@ -89,11 +92,15 @@ class EhDualChannelTransport(
     fun updateConfig(newConfig: EhNetworkConfig) {
         config = newConfig
         dohDns.clearCache()
+        ipRanker.clear()
         // Swap in FRESH ConnectionPools BEFORE asynchronously evicting old pools so new clients
         // NEVER race against old-pool eviction or inherit stale-IP sockets!
         val oldControl = controlPool
         val oldHath = hathPool
         val oldProxy = proxyFallbackPool
+        val oldControlClient = _controlClient
+        val oldHathClient = _hathClient
+        val oldProxyClient = _hathProxyFallbackClient
         controlPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
         hathPool = ConnectionPool(24, 3, TimeUnit.MINUTES)
         proxyFallbackPool = ConnectionPool(8, 2, TimeUnit.MINUTES)
@@ -105,6 +112,9 @@ class EhDualChannelTransport(
             runCatching { oldControl.evictAll() }
             runCatching { oldHath.evictAll() }
             runCatching { oldProxy.evictAll() }
+            runCatching { oldControlClient.dispatcher.executorService.shutdown() }
+            runCatching { oldHathClient.dispatcher.executorService.shutdown() }
+            runCatching { oldProxyClient?.dispatcher?.executorService?.shutdown() }
         }
     }
 
@@ -113,6 +123,9 @@ class EhDualChannelTransport(
         val oldControl = controlPool
         val oldHath = hathPool
         val oldProxy = proxyFallbackPool
+        val oldControlClient = _controlClient
+        val oldHathClient = _hathClient
+        val oldProxyClient = _hathProxyFallbackClient
         controlPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
         hathPool = ConnectionPool(24, 3, TimeUnit.MINUTES)
         proxyFallbackPool = ConnectionPool(8, 2, TimeUnit.MINUTES)
@@ -126,7 +139,20 @@ class EhDualChannelTransport(
             runCatching { oldControl.evictAll() }
             runCatching { oldHath.evictAll() }
             runCatching { oldProxy.evictAll() }
+            runCatching { oldControlClient.dispatcher.executorService.shutdown() }
+            runCatching { oldHathClient.dispatcher.executorService.shutdown() }
+            runCatching { oldProxyClient?.dispatcher?.executorService?.shutdown() }
         }
+    }
+
+    fun close() {
+        runCatching { controlPool.evictAll() }
+        runCatching { hathPool.evictAll() }
+        runCatching { proxyFallbackPool.evictAll() }
+        runCatching { _controlClient.dispatcher.executorService.shutdown() }
+        runCatching { _hathClient.dispatcher.executorService.shutdown() }
+        runCatching { _hathProxyFallbackClient?.dispatcher?.executorService?.shutdown() }
+        runCatching { evictExecutor.shutdownNow() }
     }
 
     private fun buildControlClient(cfg: EhNetworkConfig): OkHttpClient {
@@ -134,11 +160,13 @@ class EhDualChannelTransport(
             maxRequests = 48
             maxRequestsPerHost = 16
         }
+        // In proxy modes, avoid leaking target/LAN-proxy hostnames to domestic public DoH servers
+        val effectiveDns = if (cfg.routingMode == EhRoutingMode.DIRECT_DOH) dohDns else Dns.SYSTEM
         val builder = OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .connectionPool(controlPool)
             .cookieJar(cookieJar)
-            .dns(dohDns)
+            .dns(effectiveDns)
             .eventListenerFactory(
                 diagnostics.createEventListenerFactory(
                     channel = "CONTROL",
@@ -176,10 +204,11 @@ class EhDualChannelTransport(
             maxRequests = 48
             maxRequestsPerHost = 12
         }
+        val effectiveDns = if (cfg.routingMode == EhRoutingMode.FULL_PROXY) Dns.SYSTEM else dohDns
         val builder = OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .connectionPool(hathPool)
-            .dns(dohDns)
+            .dns(effectiveDns)
             .eventListenerFactory(
                 diagnostics.createEventListenerFactory(
                     channel = "HATH",
@@ -213,7 +242,7 @@ class EhDualChannelTransport(
                 maxRequestsPerHost = 6
             })
             .connectionPool(proxyFallbackPool)
-            .dns(dohDns)
+            .dns(Dns.SYSTEM)
             .eventListenerFactory(
                 diagnostics.createEventListenerFactory(
                     channel = "HATH-PROXY",

@@ -29,23 +29,22 @@ class EhCookieJar(
     private data class ScopedCookie(val value: String, val expiresAtMs: Long)
     private val extraSessionCookies = ConcurrentHashMap<String, ScopedCookie>()
 
-    fun updateAuthCookie(cookie: EhAuthCookie) {
+    fun updateAuthCookie(cookie: EhAuthCookie, clearExtraSession: Boolean = false) {
         val clean = sanitizeAuthCookie(cookie)
         synchronized(cookieLock) {
+            if (clearExtraSession) extraSessionCookies.clear()
             authCookie = clean
+            onCookieUpdated(clean)
         }
-        onCookieUpdated(clean)
     }
 
     fun clearAuth() {
-        extraSessionCookies.clear()
-        updateAuthCookie(EhAuthCookie())
+        updateAuthCookie(EhAuthCookie(), clearExtraSession = true)
     }
 
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (!isEhAuthHost(url.host)) return
         val now = System.currentTimeMillis()
-        var updatedToNotify: EhAuthCookie? = null
         synchronized(cookieLock) {
             var current = authCookie
             var changed = false
@@ -102,10 +101,9 @@ class EhCookieJar(
             }
             if (changed) {
                 authCookie = current
-                updatedToNotify = current
+                onCookieUpdated(current)
             }
         }
-        updatedToNotify?.let { onCookieUpdated(it) }
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
@@ -165,6 +163,7 @@ class EhCookieJar(
         val h = host.lowercase()
         return when {
             h == "exhentai.org" || h.endsWith(".exhentai.org") -> "ex"
+            h == "forums.e-hentai.org" -> "eh-forums"
             h == "e-hentai.org" || h.endsWith(".e-hentai.org") -> "eh"
             else -> h
         }

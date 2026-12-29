@@ -31,6 +31,9 @@ class EhUrlBuilder(
         val urlBuilder = "$base/$path".toHttpUrl().newBuilder()
         // Lock extended list layout (dm_e) so parsing never breaks when user changes web settings.
         urlBuilder.addQueryParameter("inline_set", "dm_e")
+        if (query.tab == SearchTab.POPULAR) {
+            return urlBuilder.build().toString()
+        }
         val combinedKeyword = buildString {
             val k = query.keyword.trim()
             if (k.isNotEmpty()) append(k)
@@ -99,7 +102,11 @@ class EhUrlBuilder(
     fun imageLookupUrl(): String {
         val cfg = configProvider()
         val override = cfg.baseUrlOverride?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
-        return if (override != null) "$override/image_lookup.php" else "https://upld.e-hentai.org/image_lookup.php"
+        if (override != null) return "$override/image_lookup.php"
+        return when (cfg.site) {
+            com.igonso.eh.model.EhSite.EX_HENTAI -> "https://upld.exhentai.org/image_lookup.php"
+            com.igonso.eh.model.EhSite.E_HENTAI -> "https://upld.e-hentai.org/image_lookup.php"
+        }
     }
 
     fun galleryDetailUrl(gid: Long, token: String, previewPage: Int = 0): String {
@@ -154,8 +161,8 @@ class EhUrlBuilder(
 
     /** Formats E-Hentai exclusion tokens safely without producing nested broken quotes (`-"ns:"a b$""`). */
     private fun formatExclusionToken(raw: String): String {
-        val tag = raw.trim()
-        if (tag.startsWith("-")) return tag
+        val tag = raw.trim().removePrefix("-").trim()
+        if (tag.isEmpty()) return ""
         if (tag.startsWith("\"") || tag.contains(":\"")) return "-$tag"
         val colonIdx = tag.indexOf(':')
         if (colonIdx > 0 && ' ' in tag) {

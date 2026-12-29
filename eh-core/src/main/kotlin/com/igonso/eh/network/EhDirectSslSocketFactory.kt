@@ -59,13 +59,13 @@ class EhDirectSslSocketFactory(
 
     override fun createSocket(host: InetAddress, port: Int): Socket {
         val sslSocket = delegate.createSocket(host, port) as SSLSocket
-        stripSniFromParameters(sslSocket)
+        if (sniBypassEnabledProvider()) stripSniFromParameters(sslSocket)
         return sslSocket
     }
 
     override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
         val sslSocket = delegate.createSocket(address, port, localAddress, localPort) as SSLSocket
-        stripSniFromParameters(sslSocket)
+        if (sniBypassEnabledProvider()) stripSniFromParameters(sslSocket)
         return sslSocket
     }
 

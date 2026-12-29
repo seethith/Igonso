@@ -78,6 +78,7 @@ class EhBodyStallFetcher(
         relaxWatchdogs: Boolean = false,
         disableBodyStall: Boolean = false,
         overrideClient: OkHttpClient? = null,
+        onBodyProgress: ((bytesRead: Long, contentLength: Long, elapsedMs: Long) -> Unit)? = null,
     ): EhDownloadedFile {
         var permit: EhNetworkPermit? = null
         var call: Call? = null
@@ -172,6 +173,7 @@ class EhBodyStallFetcher(
                             val now = clockMillis()
                             val readNow = bytesRead.get()
                             val realElapsed = (now - bodyStart).coerceAtLeast(1L)
+                            onBodyProgress?.invoke(readNow, contentLength, realElapsed)
                             val rate = (readNow * 1_000L) / realElapsed
                             val remaining = if (contentLength > 0L) {
                                 (contentLength - readNow).coerceAtLeast(0L)

@@ -331,6 +331,18 @@ object EhDirectMatrixProber {
         )
     }
 
+    private fun matchesSanHostRfc6125(host: String, pattern: String): Boolean {
+        val h = host.trim().lowercase()
+        val p = pattern.trim().lowercase()
+        if (h == p) return true
+        if (!p.startsWith("*.")) return false
+        val suffix = p.removePrefix("*") // e.g. ".e-hentai.org"
+        if (!h.endsWith(suffix)) return false
+        val prefix = h.removeSuffix(suffix)
+        // RFC 6125: wildcard covers exactly ONE left-most label (no dots allowed in prefix)
+        return prefix.isNotEmpty() && '.' !in prefix
+    }
+
     fun probeSingleIp(
         host: String,
         ip: String,
@@ -371,10 +383,7 @@ object EhDirectMatrixProber {
                 ?.mapNotNull { it[1]?.toString() }
                 .orEmpty()
             certSummary = sans.take(3).joinToString(",")
-            sanMatched = sans.any { pattern ->
-                pattern.equals(host, ignoreCase = true) ||
-                    (pattern.startsWith("*.") && host.endsWith(pattern.removePrefix("*"), ignoreCase = true))
-            }
+            sanMatched = sans.any { pattern -> matchesSanHostRfc6125(host, pattern) }
 
             val t2 = System.nanoTime()
             val out = sslSocket.outputStream

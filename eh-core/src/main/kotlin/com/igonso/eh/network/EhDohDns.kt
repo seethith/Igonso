@@ -114,10 +114,13 @@ class EhDohDns(
         if (EhBuiltinHosts.isHathHost(normalized)) {
             val sys = runCatching { filterIpFamily(fallbackSystemDns.lookup(hostname)) }.getOrNull()
             if (!sys.isNullOrEmpty()) {
-                cache[normalized] = CacheEntry(
-                    addresses = sys,
-                    expiresAtMs = now + HATH_DNS_CACHE_MS,
-                    cachedAtMs = now,
+                putCacheEntry(
+                    normalized,
+                    CacheEntry(
+                        addresses = sys,
+                        expiresAtMs = now + HATH_DNS_CACHE_MS,
+                        cachedAtMs = now,
+                    ),
                 )
                 recordTrace(normalized, EhDnsResolutionSource.HATH_FAST_DNS, sys)
                 return sys
@@ -152,16 +155,23 @@ class EhDohDns(
                     }
                     if (!allRejectedAsPoison) {
                         val minTtlSec = resolved.minOf { it.ttlSeconds }.coerceIn(60L, 3_600L)
-                        cache[normalized] = CacheEntry(
-                            addresses = safe,
-                            expiresAtMs = nowMillis() + minTtlSec * 1_000L,
-                            cachedAtMs = nowMillis(),
+                        putCacheEntry(
+                            normalized,
+                            CacheEntry(
+                                addresses = safe,
+                                expiresAtMs = nowMillis() + minTtlSec * 1_000L,
+                                cachedAtMs = nowMillis(),
+                            ),
                         )
                     }
                     safe
                 } else {
                     staleOrSystemFallback(normalized, cached)
                 }
+            } catch (nx: DohNxDomainException) {
+                // Authoritative NXDOMAIN proves the DoH server is healthy — NEVER trip the circuit breaker!
+                consecutiveDohFailures.set(0)
+                throw nx
             } catch (_: Exception) {
                 if (consecutiveDohFailures.incrementAndGet() >= DOH_CIRCUIT_THRESHOLD) {
                     dohCircuitOpenUntilMs.set(nowMillis() + DOH_CIRCUIT_COOLDOWN_MS)
@@ -263,6 +273,10 @@ class EhDohDns(
                     serverCooldownUntilMs.remove(serverKey)
                     return records
                 }
+            } catch (nx: DohNxDomainException) {
+                // Healthy server confirmed host does not exist — propagate immediately without cooling down server
+                serverCooldownUntilMs.remove(serverKey)
+                throw nx
             } catch (e: Exception) {
                 lastError = e
                 if (enableFailover) {
@@ -294,8 +308,31 @@ class EhDohDns(
         }
     }
 
+    private fun putCacheEntry(hostname: String, entry: CacheEntry) {
+        if (cache.size >= MAX_CACHE_HOSTS) {
+            val now = nowMillis()
+            cache.entries.removeIf { now >= it.value.expiresAtMs }
+            if (cache.size >= MAX_CACHE_HOSTS) {
+                val oldestKeys = cache.entries
+                    .sortedBy { it.value.cachedAtMs }
+                    .take((cache.size - MAX_CACHE_HOSTS / 2).coerceAtLeast(1))
+                    .map { it.key }
+                oldestKeys.forEach { cache.remove(it) }
+            }
+        }
+        cache[hostname] = entry
+    }
+
     private fun getOrCreateBootstrapClient(server: DohServer): OkHttpClient {
         val key = "${server.id}|${server.endpointUrl}"
+        if (bootstrapClients.size >= MAX_BOOTSTRAP_CLIENTS && !bootstrapClients.containsKey(key)) {
+            val evicted = bootstrapClients.keys.firstOrNull()
+            if (evicted != null) {
+                bootstrapClients.remove(evicted)?.let { old ->
+                    runCatching { old.connectionPool.evictAll() }
+                }
+            }
+        }
         return bootstrapClients.computeIfAbsent(key) {
             val bootstrapDns = Dns { host ->
                 if (server.bootstrapHost != null &&
@@ -350,5 +387,7 @@ class EhDohDns(
         private const val DOH_CIRCUIT_COOLDOWN_MS = 5L * 60L * 1_000L
         private const val SERVER_COOLDOWN_MS = 5L * 60L * 1_000L
         private const val MAX_TRACE_HOSTS = 512
+        private const val MAX_CACHE_HOSTS = 512
+        private const val MAX_BOOTSTRAP_CLIENTS = 16
     }
 }

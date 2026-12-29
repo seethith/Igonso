@@ -10,6 +10,10 @@ class EhIpBannedException(
     message: String,
 ) : EhException(message)
 
+class EhRateLimitException(
+    message: String = "请求过于频繁，请稍候几秒后再试",
+) : EhException(message)
+
 class EhQuotaExceededException(
     message: String = "当前 IP 或账号已触达 E-Hentai 图片配额上限 (509)",
 ) : EhException(message)

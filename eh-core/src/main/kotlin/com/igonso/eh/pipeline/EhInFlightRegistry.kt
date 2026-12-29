@@ -53,6 +53,7 @@ class EhInFlightRegistry<K : Any, V>(
     private val scope: CoroutineScope,
     private val cancellationGraceMs: Long = 350L,
     private val visibleTracker: EhVisibleRequestTracker = EhVisibleRequestTracker(),
+    private val onPromotedToVisible: () -> Unit = {},
 ) {
     private class Entry<V>(
         val deferred: Deferred<V>,
@@ -72,25 +73,37 @@ class EhInFlightRegistry<K : Any, V>(
         priority: EhRequestPriority,
         onStatus: ((String) -> Unit)? = null,
         protectedFromPrefetchCancel: Boolean = false,
+        bypassExisting: Boolean = false,
         loader: suspend (EhLoadHandle) -> V,
     ): V {
+        var displacedOld: Entry<V>? = null
         val selected = entries.compute(key) { _, existing ->
-            val reusable = existing?.takeIf { !it.deferred.isCompleted && !it.deferred.isCancelled }
+            val reusable = if (bypassExisting) {
+                if (existing != null && !existing.deferred.isCompleted &&
+                    existing.visibleConsumers.get() <= 0 && existing.protectedConsumers.get() <= 0
+                ) {
+                    displacedOld = existing
+                }
+                null
+            } else {
+                existing?.takeIf { !it.deferred.isCompleted && !it.deferred.isCancelled }
+            }
             val target = reusable ?: createEntry(key, loader)
             if (protectedFromPrefetchCancel) target.protectedConsumers.incrementAndGet()
             retain(target, priority)
             target
         }!!
+        displacedOld?.deferred?.cancel()
 
-        if (onStatus != null) {
-            selected.statusListeners.add(onStatus)
-            val cachedStatus = selected.lastStatusRef.get()
-            if (cachedStatus.isNotBlank()) {
-                runCatching { onStatus(cachedStatus) }
-            }
-        }
-        selected.deferred.start()
         return try {
+            if (onStatus != null) {
+                selected.statusListeners.add(onStatus)
+                val cachedStatus = selected.lastStatusRef.get()
+                if (cachedStatus.isNotBlank()) {
+                    runCatching { onStatus(cachedStatus) }
+                }
+            }
+            selected.deferred.start()
             selected.deferred.await()
         } finally {
             if (onStatus != null) {
@@ -160,10 +173,14 @@ class EhInFlightRegistry<K : Any, V>(
 
     private fun retain(entry: Entry<V>, priority: EhRequestPriority) {
         if (priority == EhRequestPriority.VISIBLE) {
+            val wasPrefetch = entry.visibleConsumers.get() <= 0 && entry.prefetchConsumers.get() > 0
             entry.visibleConsumers.incrementAndGet()
             visibleTracker.retain()
             entry.priorityRef.set(EhRequestPriority.VISIBLE)
             entry.promotedToVisible.complete(Unit)
+            if (wasPrefetch) {
+                runCatching { onPromotedToVisible() }
+            }
         } else {
             entry.prefetchConsumers.incrementAndGet()
             if (entry.visibleConsumers.get() <= 0) {

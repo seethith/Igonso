@@ -3,7 +3,7 @@ package com.igonso.eh.pipeline
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 
-/** Dynamically resizable coroutine permit pool (ported from Hitonsee ReaderDynamicLimiter). */
+/** Dynamically resizable coroutine permit pool. */
 class EhDynamicLimiter(initialLimit: Int) {
     @Volatile
     var limit: Int = initialLimit.coerceAtLeast(0)
