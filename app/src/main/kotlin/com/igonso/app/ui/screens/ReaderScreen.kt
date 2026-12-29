@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -85,6 +86,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -227,11 +229,11 @@ internal fun buildDoublePageSpreads(
 }
 
 /**
- * Hitonsee-inspired Flagship Immersive Reader (v0.5.0):
+ * Flagship Immersive OLED Reader:
  * - True Edge-to-Edge Immersive Fullscreen (system bars + cutout safe areas + live scrubber preview bubble)
  * - 5 Reading Modes: 页漫 (LTR) / 日漫 (RTL) / 双页对开 (LTR & RTL with smart wide-spread & cover offset) / 条漫
- * - Auto-Crop Scanner White Margins, Long-Press Page Context Sheet (Save/Share/Bookmark/Reverse-Search/nl)
- * - Hands-Free Auto-Scroll / Auto-Page-Turn, Independent Brightness, Background Theme & OLED Dimming
+ * - Explicit Full-Res Original Image loader, Per-Gallery Mode Memory, Auto-Crop Scanner White Margins,
+ *   Long-Press Page Context Sheet, Hands-Free Auto-Scroll, Independent Brightness, Background Theme & OLED Dimming
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -255,6 +257,7 @@ fun ReaderScreen(
 
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showJumpDialog by remember { mutableStateOf(false) }
+    var showUnfavoriteConfirm by remember { mutableStateOf(false) }
     var scrubbingPage by remember { mutableStateOf<Int?>(null) }
     var longPressedPage by remember { mutableStateOf<Int?>(null) }
     var autoScrollActive by remember { mutableStateOf(false) }
@@ -344,7 +347,7 @@ fun ReaderScreen(
         }
     }
 
-    // Live clock + battery percentage for Hitonsee corner mini-HUD
+    // Live clock + battery percentage for corner mini-HUD
     var clockAndBattery by remember { mutableStateOf("") }
     LaunchedEffect(uiPrefs.showCornerHud) {
         if (!uiPrefs.showCornerHud) return@LaunchedEffect
@@ -498,6 +501,15 @@ fun ReaderScreen(
             )
             val currentSpreads by rememberUpdatedState(spreads)
             var spreadPinching by remember { mutableStateOf(false) }
+
+            // Re-anchor spreadPagerState whenever dynamically detected wide pages shift spread indices!
+            LaunchedEffect(spreads) {
+                val anchorPage = state.currentPage
+                val anchoredSpread = spreads.indexOfFirst { anchorPage in it }
+                if (anchoredSpread >= 0 && spreadPagerState.currentPage != anchoredSpread) {
+                    spreadPagerState.scrollToPage(anchoredSpread)
+                }
+            }
 
             LaunchedEffect(spreadPagerState) {
                 snapshotFlow { spreadPagerState.isScrollInProgress }
@@ -852,6 +864,11 @@ fun ReaderScreen(
                                         val maxX = size.width * (webtoonScale - 1f) / 2f
                                         webtoonOffsetX = (webtoonOffsetX + panChange.x).coerceIn(-maxX, maxX)
                                         event.changes.forEach { if (it.pressed) it.consume() }
+                                    } else if (abs(panChange.y) > 0.5f) {
+                                        // Dampen vertical scroll by 1/webtoonScale so zoomed webtoon pans at natural 1:1 finger speed!
+                                        val scaledDeltaY = -panChange.y / webtoonScale
+                                        uiScope.launch { listState.scrollBy(scaledDeltaY) }
+                                        event.changes.forEach { if (it.pressed) it.consume() }
                                     }
                                 }
                             } while (event.changes.any { it.pressed })
@@ -972,14 +989,16 @@ fun ReaderScreen(
             }
         }
 
-        // Hitonsee 4-Corner Minimalist Floating HUD
+        // 4-Corner Minimalist Floating HUD
         if (uiPrefs.showCornerHud && !state.showHud) {
             val res = state.currentPageState.result
             val leftText = buildString {
                 append("${state.currentPage}/$totalPages")
-                if (res != null && res.throughputKbPerSec > 0) {
+                if (state.currentPageState.isOriginQuality) {
+                    append(" · 原图")
+                } else if (uiPrefs.showReaderTelemetry && res != null && res.throughputKbPerSec > 0) {
                     append(" · ${res.throughputKbPerSec}KB/s")
-                } else if (res?.fromDiskCache == true) {
+                } else if (uiPrefs.showReaderTelemetry && res?.fromDiskCache == true) {
                     append(" · 瞬切")
                 }
             }
@@ -1055,10 +1074,14 @@ fun ReaderScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     val res = state.currentPageState.result
-                    val sub = if (res != null) {
-                        "${state.mode.label} · ${if (res.fromDiskCache) "DISK" else if (res.resolvedViaShowpage) "JSON" else "HTML"} · ${res.totalMs}ms · ${res.hathNode.substringBefore(".hath.network")}"
+                    val isOrigin = state.currentPageState.isOriginQuality
+                    val sub = if (uiPrefs.showReaderTelemetry && res != null) {
+                        "${state.mode.label} · ${if (isOrigin) "原图" else if (res.fromDiskCache) "DISK" else if (res.resolvedViaShowpage) "JSON" else "HTML"} · ${res.totalMs}ms · ${res.hathNode.substringBefore(".hath.network")}"
                     } else {
-                        "${state.mode.label} · ${state.currentPage}/$totalPages"
+                        buildString {
+                            append("${state.mode.label} · 第 ${state.currentPage}/$totalPages 页")
+                            if (isOrigin) append(" · 官方原图")
+                        }
                     }
                     Text(sub, color = OledColors.TextSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -1090,19 +1113,21 @@ fun ReaderScreen(
                         tint = if (currentPageBookmarked) OledColors.Warning else Color.White,
                     )
                 }
-                IconButton(onClick = { controller.goToReaderPage(state.currentPage, forceNlReload = true) }) {
-                    Icon(Icons.Rounded.Autorenew, contentDescription = "换线重试", tint = MaterialTheme.colorScheme.primary)
-                }
                 if (isLoggedIn) {
                     val isFav = state.favoriteSlot != null
                     IconButton(
                         onClick = {
-                            controller.updateGalleryFavorite(
-                                gid = state.gid,
-                                token = state.token,
-                                favcat = if (isFav) null else 0,
-                            ) { _, msg ->
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            if (isFav) {
+                                // Prevent accidental 1-tap unfavorite wiping user's custom folder & note!
+                                showUnfavoriteConfirm = true
+                            } else {
+                                controller.updateGalleryFavorite(
+                                    gid = state.gid,
+                                    token = state.token,
+                                    favcat = 0,
+                                ) { _, msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
                             }
                         },
                     ) {
@@ -1261,6 +1286,29 @@ fun ReaderScreen(
         }
     }
 
+    // Unfavorite confirmation dialog (prevents accidental tap from erasing folder + note)
+    if (showUnfavoriteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showUnfavoriteConfirm = false },
+            containerColor = OledColors.Surface,
+            title = { Text("取消收藏此画廊？", color = OledColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+            text = { Text("取消收藏会移除其所在收藏夹分类与收藏备注。", color = OledColors.TextSecondary, fontSize = 12.sp) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnfavoriteConfirm = false
+                        controller.updateGalleryFavorite(gid = state.gid, token = state.token, favcat = null) { _, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                ) { Text("确认取消") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnfavoriteConfirm = false }) { Text("保留收藏") }
+            },
+        )
+    }
+
     // Jump-to-Page Dialog
     if (showJumpDialog) {
         var pageInput by remember { mutableStateOf(state.currentPage.toString()) }
@@ -1275,6 +1323,14 @@ fun ReaderScreen(
                     label = { Text("页码 (1 - $totalPages)", fontSize = 12.sp) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = OledColors.Hairline,
+                        focusedTextColor = OledColors.TextPrimary,
+                        unfocusedTextColor = OledColors.TextPrimary,
+                        focusedLabelColor = MaterialTheme.colorScheme.primary,
+                        unfocusedLabelColor = OledColors.TextSecondary,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
@@ -1370,6 +1426,22 @@ fun ReaderScreen(
                             onError = { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() },
                         )
                     }
+                    ReaderQuickActionChip(
+                        icon = Icons.Rounded.HighQuality,
+                        label = if (ps?.isOriginQuality == true) "已是原图" else "加载原图",
+                        highlighted = ps?.isOriginQuality == true,
+                    ) {
+                        longPressedPage = null
+                        if (!isLoggedIn) {
+                            Toast.makeText(context, "加载官方原图需要先登录 E 站账号", Toast.LENGTH_SHORT).show()
+                            onOpenLogin()
+                        } else {
+                            Toast.makeText(context, "正在请求第 $targetPage 页官方原图...", Toast.LENGTH_SHORT).show()
+                            controller.loadOriginReaderPage(targetPage) { _, msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
                     ReaderQuickActionChip(icon = Icons.Rounded.Autorenew, label = "nl 换线重拉") {
                         longPressedPage = null
                         controller.ensureReaderPageLoaded(targetPage, forceNlReload = true)
@@ -1380,7 +1452,7 @@ fun ReaderScreen(
         }
     }
 
-    // Hitonsee Bottom Settings Sheet inside Reader (5 modes, Double-Page cover offset, Auto-Crop, Auto-Scroll, Brightness, Bg)
+    // Bottom Settings Sheet inside Reader (5 modes, Origin Image, Double-Page cover offset, Auto-Crop, Auto-Scroll, Brightness, Bg)
     if (showSettingsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showSettingsSheet = false },
@@ -1395,7 +1467,46 @@ fun ReaderScreen(
             ) {
                 Text("阅读设置", color = OledColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
 
-                Text("阅读方向与模式（支持横屏/平板双页对开）", color = OledColors.TextSecondary, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            showSettingsSheet = false
+                            if (!isLoggedIn) {
+                                Toast.makeText(context, "加载官方原图需要先登录账号", Toast.LENGTH_SHORT).show()
+                                onOpenLogin()
+                            } else {
+                                Toast.makeText(context, "正在拉取第 ${state.currentPage} 页官方原图...", Toast.LENGTH_SHORT).show()
+                                controller.loadOriginReaderPage(state.currentPage) { _, msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.HighQuality, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (state.currentPageState.isOriginQuality) "当前页已是原图" else "加载本页原图",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showSettingsSheet = false
+                            controller.goToReaderPage(state.currentPage, forceNlReload = true)
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.Autorenew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("本页 nl 换线", fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+
+                Text("阅读方向与模式（按本自动记忆 · 支持双页对开）", color = OledColors.TextSecondary, fontSize = 12.sp)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1553,6 +1664,9 @@ fun ReaderScreen(
                 }
                 ReaderToggleLine("四角迷你浮标（页码 / 时间电量）", uiPrefs.showCornerHud) {
                     controller.updateUiPrefs(uiPrefs.copy(showCornerHud = it))
+                }
+                ReaderToggleLine("极客模式：显示 H@H 节点与延迟遥测", uiPrefs.showReaderTelemetry) {
+                    controller.updateUiPrefs(uiPrefs.copy(showReaderTelemetry = it))
                 }
                 Spacer(Modifier.height(14.dp))
             }
@@ -1867,16 +1981,16 @@ private fun PagerPageCanvas(
                             translationY = offset.y + cropTy,
                         ),
                 )
-                // Reproject the latest HD tile dynamically into current screen space -> zero blurry flicker while panning!
-                val activeHd = lastHdTile?.takeIf { !it.bitmap.isRecycled && cropBoostScale <= 1.01f }
-                if (activeHd != null && scale >= 1.8f && viewportSize.width > 0 && viewportSize.height > 0) {
+                // Reproject the latest HD tile dynamically into current screen space (works seamlessly with Auto-Crop too!)
+                val activeHd = lastHdTile?.takeIf { !it.bitmap.isRecycled }
+                if (activeHd != null && scale >= 1.6f && viewportSize.width > 0 && viewportSize.height > 0) {
                     val vw = viewportSize.width.toFloat()
                     val vh = viewportSize.height.toFloat()
                     val fitScale = minOf(vw / activeHd.srcW.toFloat(), vh / activeHd.srcH.toFloat())
-                    val drawnW = activeHd.srcW * fitScale * scale
-                    val drawnH = activeHd.srcH * fitScale * scale
-                    val imgLeft = (vw - drawnW) / 2f + offset.x
-                    val imgTop = (vh - drawnH) / 2f + offset.y
+                    val drawnW = activeHd.srcW * fitScale * effectiveScale
+                    val drawnH = activeHd.srcH * fitScale * effectiveScale
+                    val imgLeft = (vw - drawnW) / 2f + offset.x + cropTx
+                    val imgTop = (vh - drawnH) / 2f + offset.y + cropTy
                     val dstLeft = imgLeft + (activeHd.srcLeft.toFloat() / activeHd.srcW.toFloat()) * drawnW
                     val dstTop = imgTop + (activeHd.srcTop.toFloat() / activeHd.srcH.toFloat()) * drawnH
                     val dstW = ((activeHd.srcRight - activeHd.srcLeft).toFloat() / activeHd.srcW.toFloat() * drawnW).coerceAtLeast(1f)
