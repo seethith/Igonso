@@ -117,7 +117,7 @@ class IgonsoEngine(context: Context) {
     val cookieJar = EhCookieJar(
         initialCookie = settings.loadAuthCookie(),
         onCookieUpdated = { updated ->
-            settings.saveAuthCookie(updated)
+            settings.saveAuthCookieAsync(updated)
             onAuthCookieSynced?.invoke(updated)
         },
     )

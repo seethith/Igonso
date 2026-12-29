@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal class DetailDelegate(
     private val engine: IgonsoEngine,
@@ -132,27 +133,36 @@ internal class DetailDelegate(
                                 }.onSuccess { refreshed ->
                                     engine.readerPipeline.seedGalleryDetail(refreshed)
                                     engine.preSliceSpriteSheet(refreshed.pageTokens)
-                                    _detail.update { cur ->
-                                        if (cur.detail?.gid == gid) {
-                                            val merged = (refreshed.pageTokens + cur.allPageTokens)
-                                                .distinctBy { it.pageIndex }
-                                                .sortedBy { it.pageIndex }
-                                            cur.copy(
-                                                detail = refreshed,
-                                                allPageTokens = merged,
-                                                firstSpriteSheetReady = true,
-                                                spriteRetryCount = cur.spriteRetryCount + 1,
-                                            ).also { detailStateCache[gid] = it }
-                                        } else cur
+                                    withContext(Dispatchers.Main.immediate) {
+                                        _detail.update { cur ->
+                                            if (cur.detail?.gid == gid) {
+                                                val merged = (refreshed.pageTokens + cur.allPageTokens)
+                                                    .distinctBy { it.pageIndex }
+                                                    .sortedBy { it.pageIndex }
+                                                cur.copy(
+                                                    detail = refreshed,
+                                                    allPageTokens = merged,
+                                                    firstSpriteSheetReady = true,
+                                                    spriteRetryCount = cur.spriteRetryCount + 1,
+                                                ).also { detailStateCache[gid] = it }
+                                            } else cur
+                                        }
                                     }
-                                }.onFailure {
-                                    _detail.update { cur ->
-                                        if (cur.detail?.gid == gid) cur.copy(firstSpriteSheetReady = true) else cur
+                                }.onFailure { err ->
+                                    if (err is CancellationException) throw err
+                                    withContext(Dispatchers.Main.immediate) {
+                                        _detail.update { cur ->
+                                            if (cur.detail?.gid == gid) cur.copy(firstSpriteSheetReady = true) else cur
+                                        }
                                     }
                                 }
                             } else {
-                                _detail.update { cur ->
-                                    if (cur.detail?.gid == gid) cur.copy(firstSpriteSheetReady = true).also { detailStateCache[gid] = it } else cur
+                                withContext(Dispatchers.Main.immediate) {
+                                    _detail.update { cur ->
+                                        if (cur.detail?.gid == gid) {
+                                            cur.copy(firstSpriteSheetReady = true).also { detailStateCache[gid] = it }
+                                        } else cur
+                                    }
                                 }
                             }
                         }

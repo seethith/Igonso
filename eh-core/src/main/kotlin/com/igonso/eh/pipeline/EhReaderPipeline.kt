@@ -438,12 +438,28 @@ class EhReaderPipeline(
         scope.launch {
             val metaEnd = minOf(3, total)
             for (p in 1..metaEnd) {
-                runCatching { ensureResolvedMeta(detail.gid, detail.token, p) }
+                if (isQuotaCircuitOpen() || isIpBanCircuitOpen()) return@launch
+                try {
+                    ensureResolvedMeta(detail.gid, detail.token, p)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: EhQuotaExceededException) {
+                    quota509Errors.incrementAndGet()
+                    tripQuotaOrBanCircuit(e)
+                    return@launch
+                } catch (e: EhIpBannedException) {
+                    tripQuotaOrBanCircuit(e)
+                    return@launch
+                } catch (_: Throwable) {
+                }
             }
-            if (prefetchFirstPageImage && getCachedPageFile(detail.gid, 1) == null) {
-                runCatching {
+            if (prefetchFirstPageImage && !isQuotaCircuitOpen() && !isIpBanCircuitOpen() && getCachedPageFile(detail.gid, 1) == null) {
+                try {
                     val res = loadPage(detail.gid, detail.token, 1, EhRequestPriority.PREFETCH, false, null)
                     onPageCachedToDisk?.invoke(detail.gid, 1, res.file)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -1135,6 +1151,15 @@ class EhReaderPipeline(
         } else {
             tmpFile.delete()
             val err = res.exceptionOrNull()
+            if (err is EhQuotaExceededException) {
+                quota509Errors.incrementAndGet()
+                tripQuotaOrBanCircuit(err)
+                throw err
+            }
+            if (err is EhIpBannedException) {
+                tripQuotaOrBanCircuit(err)
+                throw err
+            }
             if (err is EhOriginGpRequiredException) {
                 // Auto-circuit-break /fullimg/ for 30 minutes so 0-GP accounts don't waste timeouts on every page!
                 originGpCircuitUntilMs = System.currentTimeMillis() + ORIGIN_GP_CIRCUIT_MS
@@ -1427,7 +1452,9 @@ class EhReaderPipeline(
                 slowRate = secondaryErr.observedBytesPerSec
             }
 
-            val err = checkNotNull(secondErr ?: firstErr)
+            val candidates = listOfNotNull(firstErr, secondErr)
+            val err = candidates.firstOrNull { it is EhQuotaExceededException || it is EhIpBannedException }
+                ?: checkNotNull(secondErr ?: firstErr)
             return DelayedRaceOutcome.BothFailed(
                 error = err,
                 latestSource = secSrc ?: primarySource,
@@ -1497,12 +1524,21 @@ class EhReaderPipeline(
         nlChain: List<String>,
     ): ResolvedPageSource {
         nlSwitches.incrementAndGet()
-        val refreshed = apiClient.resolvePageSource(
-            gid = gid,
-            ptoken = current.ptoken,
-            pageIndex = current.pageIndex,
-            nlChain = nlChain,
-        )
+        val refreshed = try {
+            apiClient.resolvePageSource(
+                gid = gid,
+                ptoken = current.ptoken,
+                pageIndex = current.pageIndex,
+                nlChain = nlChain,
+            )
+        } catch (quota: EhQuotaExceededException) {
+            quota509Errors.incrementAndGet()
+            tripQuotaOrBanCircuit(quota)
+            throw quota
+        } catch (ban: EhIpBannedException) {
+            tripQuotaOrBanCircuit(ban)
+            throw ban
+        }
         harvestNeighborPtokens(gid, galleryToken, refreshed)
         putCachedMeta(PageKey(gid, current.pageIndex), refreshed)
         return refreshed
@@ -1518,11 +1554,20 @@ class EhReaderPipeline(
         val mutex = metaMutexFor(key)
         return mutex.withLock {
             getFreshCachedMeta(key)?.let { return it }
-            val ptoken = ensurePageToken(gid, galleryToken, pageIndex)
-            val resolved = apiClient.resolvePageSource(gid, ptoken, pageIndex, nlChain = emptyList())
-            harvestNeighborPtokens(gid, galleryToken, resolved)
-            putCachedMeta(key, resolved)
-            resolved
+            try {
+                val ptoken = ensurePageToken(gid, galleryToken, pageIndex)
+                val resolved = apiClient.resolvePageSource(gid, ptoken, pageIndex, nlChain = emptyList())
+                harvestNeighborPtokens(gid, galleryToken, resolved)
+                putCachedMeta(key, resolved)
+                resolved
+            } catch (quota: EhQuotaExceededException) {
+                quota509Errors.incrementAndGet()
+                tripQuotaOrBanCircuit(quota)
+                throw quota
+            } catch (ban: EhIpBannedException) {
+                tripQuotaOrBanCircuit(ban)
+                throw ban
+            }
         }
     }
 

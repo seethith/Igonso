@@ -91,7 +91,9 @@ class IgonsoController(val engine: IgonsoEngine) {
             scope = scope,
             uiPrefsProvider = { libraryAccountDelegate.uiPrefs.value },
             isLowQuotaProvider = { _lab.value.imageLimits?.isLowQuota == true },
-            detailFallbackCoverProvider = { detailDelegate.detail.value.fallbackCoverUrl },
+            detailFallbackCoverProvider = { gid ->
+                detailDelegate.detail.value.takeIf { it.requestedGid == gid }?.fallbackCoverUrl.orEmpty()
+            },
             detailCachedFavoriteProvider = { gid -> detailDelegate.cachedFavoriteSlot(gid) },
             onUpdateDefaultReaderMode = { mode ->
                 val cur = libraryAccountDelegate.uiPrefs.value
@@ -116,6 +118,7 @@ class IgonsoController(val engine: IgonsoEngine) {
             onSyncDefaultReaderMode = { mode -> readerDelegate.syncDefaultMode(mode) },
             onClearReaderLoadedPages = { readerDelegate.clearLoadedPages() },
             onDetailActionBanner = { gid, msg -> detailDelegate.setActionBanner(gid, msg) },
+            onClearDetailCache = { detailDelegate.clearCache() },
             onOpenOnlineReader = { detail, page -> readerDelegate.openReader(detail, page) },
             onOpenOfflineReader = { task, page -> readerDelegate.openOfflineReader(task, page) },
         )

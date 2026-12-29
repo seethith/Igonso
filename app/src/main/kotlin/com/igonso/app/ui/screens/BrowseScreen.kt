@@ -93,7 +93,6 @@ import com.igonso.app.ui.components.IgonsoGalleryCard
 import com.igonso.app.ui.components.IgonsoGallerySkeletonGrid
 import com.igonso.app.ui.components.IgonsoShimmerBox
 import com.igonso.app.ui.components.igonsoTextFieldColors
-import com.igonso.app.ui.components.igonsoTextFieldColors
 import com.igonso.app.ui.components.specularRimBrush
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController

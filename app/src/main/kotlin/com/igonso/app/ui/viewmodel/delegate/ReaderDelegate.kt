@@ -33,7 +33,7 @@ internal class ReaderDelegate(
     private val scope: CoroutineScope,
     private val uiPrefsProvider: () -> IgonsoUiPrefs,
     private val isLowQuotaProvider: () -> Boolean,
-    private val detailFallbackCoverProvider: () -> String,
+    private val detailFallbackCoverProvider: (Long) -> String,
     private val detailCachedFavoriteProvider: (Long) -> Int?,
     private val onUpdateDefaultReaderMode: (ReaderMode) -> Unit,
     private val onHistoryUpdated: (List<ReadHistoryEntry>) -> Unit,
@@ -105,7 +105,7 @@ internal class ReaderDelegate(
         val safePage = startPage.coerceIn(1, detail.pages.coerceAtLeast(1))
         val remembered = engine.settings.loadGalleryReaderMode(detail.gid)
         val mode = ReaderMode.fromName(remembered ?: uiPrefsProvider().readerModeName)
-        val cover = detailFallbackCoverProvider().ifBlank { detail.coverUrl }
+        val cover = detail.coverUrl.ifBlank { detailFallbackCoverProvider(detail.gid) }
         _reader.value = ReaderUiState(
             gid = detail.gid,
             token = detail.token,
@@ -198,7 +198,7 @@ internal class ReaderDelegate(
         readerSessionGen.incrementAndGet()
         cancelAllVisibleLoadJobs()
         engine.readerPipeline.cancelAllPrefetch()
-        _reader.update { it.copy(pages = emptyMap(), showHud = false, jumpToPageEvent = null) }
+        _reader.update { it.copy(gid = 0L, pages = emptyMap(), showHud = false, jumpToPageEvent = null) }
     }
 
     fun dispose() {
@@ -600,6 +600,12 @@ internal class ReaderDelegate(
                 val sizeMb = res.bytes / (1024f * 1024f)
                 onResult(true, "已加载官方原图 (${"%.2f".format(sizeMb)} MB · ${media.sourceWidth}×${media.sourceHeight})")
             } catch (ce: CancellationException) {
+                updateReaderPageState(
+                    gid = gid,
+                    sessionGen = sessionGen,
+                    pageState = prev?.copy(isLoading = false, statusText = "")
+                        ?: ReaderPageState(pageIndex = pageIndex, placeholderSprite = spriteThumb, isLoading = false),
+                )
                 throw ce
             } catch (err: Throwable) {
                 val msg = err.message ?: err::class.java.simpleName

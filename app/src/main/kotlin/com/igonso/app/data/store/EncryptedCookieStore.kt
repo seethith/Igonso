@@ -1,12 +1,16 @@
 package com.igonso.app.data.store
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import com.igonso.eh.model.EhAuthCookie
+import kotlinx.serialization.SerializationException
 import java.io.File
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -156,10 +160,20 @@ class EncryptedCookieStore(
                 String(plain, Charsets.UTF_8),
             )
             dto.toDomain()
-        } catch (_: Throwable) {
-            // Key invalidated (ROM flash/backup restore) or tampered ciphertext: clear safely without crash loop
-            blobStore.delete()
-            cipher.resetKey()
+        } catch (t: Throwable) {
+            // Only wipe ciphertext/key on permanent crypto/format corruption; transient Keystore IPC hiccups must not log the user out.
+            val unrecoverable = t is AEADBadTagException ||
+                t is KeyPermanentlyInvalidatedException ||
+                t is UnrecoverableKeyException ||
+                t is IllegalArgumentException ||
+                t is SerializationException ||
+                t.cause is AEADBadTagException ||
+                t.cause is KeyPermanentlyInvalidatedException ||
+                t.cause is UnrecoverableKeyException
+            if (unrecoverable) {
+                blobStore.delete()
+                cipher.resetKey()
+            }
             null
         }
     }

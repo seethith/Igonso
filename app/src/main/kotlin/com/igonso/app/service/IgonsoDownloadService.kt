@@ -55,14 +55,17 @@ class IgonsoDownloadService : Service() {
             engine.downloadManager.pauseAllWithReason("后台保活已达系统 6 小时上限，已自动暂停，回到 App 可一键续传")
         }
         postTimeoutNotice()
+        serviceRunning.set(false)
         stopForegroundCompat()
         stopSelf()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        serviceRunning.set(true)
         val engine = (application as IgonsoApplication).engine
         if (intent?.action == ACTION_PAUSE_ALL) {
             engine.downloadManager.pauseAll()
+            serviceRunning.set(false)
             stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
@@ -98,6 +101,7 @@ class IgonsoDownloadService : Service() {
                         completedTitlesInSession.clear()
                     }
                     hadActiveTasks = false
+                    serviceRunning.set(false)
                     stopForegroundCompat()
                     stopSelf()
                 } else {

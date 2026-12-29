@@ -34,8 +34,8 @@ class EhCookieJar(
         synchronized(cookieLock) {
             if (clearExtraSession) extraSessionCookies.clear()
             authCookie = clean
-            onCookieUpdated(clean)
         }
+        onCookieUpdated(clean)
     }
 
     fun clearAuth() {
@@ -45,6 +45,7 @@ class EhCookieJar(
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (!isEhAuthHost(url.host)) return
         val now = System.currentTimeMillis()
+        var updatedToNotify: EhAuthCookie? = null
         synchronized(cookieLock) {
             var current = authCookie
             var changed = false
@@ -101,9 +102,10 @@ class EhCookieJar(
             }
             if (changed) {
                 authCookie = current
-                onCookieUpdated(current)
+                updatedToNotify = current
             }
         }
+        updatedToNotify?.let(onCookieUpdated)
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {

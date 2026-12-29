@@ -47,6 +47,7 @@ internal class LibraryAccountDelegate(
     private val onSyncDefaultReaderMode: (ReaderMode) -> Unit,
     private val onClearReaderLoadedPages: () -> Unit,
     private val onDetailActionBanner: (Long?, String) -> Unit,
+    private val onClearDetailCache: () -> Unit,
     private val onOpenOnlineReader: (GalleryDetail, Int) -> Unit,
     private val onOpenOfflineReader: (DownloadGalleryTask, Int) -> Unit,
 ) {
@@ -265,6 +266,7 @@ internal class LibraryAccountDelegate(
                 // Use full engine.updateNetworkConfig so multiIpRacer, showkey & pipeline meta also flush!
                 engine.updateNetworkConfig(cfg)
                 engine.updateAuthCookie(cookie)
+                onClearDetailCache()
                 onSyncDefaultReaderMode(ReaderMode.fromName(prefs.readerModeName))
                 onSyncBrowseSite(cfg.site)
                 _lab.update {
@@ -452,6 +454,7 @@ internal class LibraryAccountDelegate(
         val changed = _lab.value.config.site != site
         applyNetworkConfig(_lab.value.config.copy(site = site))
         if (changed) {
+            onClearDetailCache()
             onRefreshBrowse(true)
         }
     }
@@ -543,6 +546,7 @@ internal class LibraryAccountDelegate(
     fun saveCookieString(raw: String) {
         val parsed = EhAuthCookie.parse(raw)
         engine.updateAuthCookie(parsed)
+        onClearDetailCache()
         val banner = if (parsed.hasExAccess) {
             "Cookie 已保存（含 ExHentai 里站权限，正在验证有效态...）"
         } else if (parsed.isLoggedIn) {
@@ -579,6 +583,7 @@ internal class LibraryAccountDelegate(
                 )
             }
             if (result.success) {
+                onClearDetailCache()
                 onSuccess()
                 fetchLiveImageLimits()
                 fetchAccountHathPolicy()
@@ -598,6 +603,7 @@ internal class LibraryAccountDelegate(
             uconfig = if (prev.memberId == cleanMember) prev.uconfig else "",
         )
         engine.updateAuthCookie(cookie)
+        onClearDetailCache()
         _lab.update {
             it.copy(
                 authCookie = cookie,
@@ -637,6 +643,7 @@ internal class LibraryAccountDelegate(
                 )
             }
             if (sessionValid) {
+                onClearDetailCache()
                 fetchAccountHathPolicy()
                 onRefreshBrowse(true)
             }
@@ -648,6 +655,7 @@ internal class LibraryAccountDelegate(
         engine.apiClient.clearShowkeyCache()
         engine.readerPipeline.invalidateForContextChange()
         engine.settings.clearBrowseSnapshot()
+        onClearDetailCache()
         AndroidMediaActions.clearWebViewSessionData()
         val wasEx = _lab.value.config.site == EhSite.EX_HENTAI
         if (wasEx) {

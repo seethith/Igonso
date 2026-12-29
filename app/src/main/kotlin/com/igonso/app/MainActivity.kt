@@ -279,6 +279,15 @@ class IgonsoAppViewModel(
     fun pushRoute(next: IgonsoRoute) {
         if (backStack.lastOrNull() != next) {
             backStack.add(next)
+            if (next is IgonsoRoute.Reader) {
+                val r = controller.reader.value
+                if (r.gid > 0L) {
+                    savedStateHandle[KEY_READER_GID] = r.gid
+                    savedStateHandle[KEY_READER_TOKEN] = r.token
+                    savedStateHandle[KEY_READER_PAGE] = r.currentPage
+                    savedStateHandle[KEY_READER_OFFLINE] = r.isOfflineSession
+                }
+            }
             persistNavState()
         }
     }
@@ -597,14 +606,18 @@ class MainActivity : ComponentActivity() {
                     }
 
                     override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
-                        if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL ||
-                            errorCode == BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT
-                        ) {
+                        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                        if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL || !canUseDeviceAuthentication()) {
                             // Never trap user if device security was removed externally
                             appVm.isAppLocked.value = false
                             appVm.lockErrorMessage.value = ""
                             consumePendingExternalIntentIfUnlocked()
+                        } else if ((errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT) &&
+                            km?.isDeviceSecure == true
+                        ) {
+                            // Fail-closed on PIN/Pattern-only devices: fall back to DEVICE_CREDENTIAL instead of unlocking!
+                            triggerDeviceCredentialFallback(signal, errString?.toString().orEmpty())
                         } else if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
                             errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
                             errorCode == 13 // BIOMETRIC_ERROR_NEGATIVE_BUTTON
@@ -623,34 +636,42 @@ class MainActivity : ComponentActivity() {
         } catch (t: Throwable) {
             // Fail-closed: NEVER silently bypass the lock screen on unexpected ROM errors;
             // fall back once to DEVICE_CREDENTIAL-only prompt, or display retry error.
-            runCatching {
-                val fallbackPrompt = BiometricPrompt.Builder(this)
-                    .setTitle("解锁 Igonso")
-                    .setSubtitle("请使用设备锁屏密码解锁")
-                    .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-                    .build()
-                fallbackPrompt.authenticate(
-                    signal,
-                    mainExecutor,
-                    object : BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+            triggerDeviceCredentialFallback(signal, t.message ?: "ROM 错误")
+        }
+    }
+
+    private fun triggerDeviceCredentialFallback(signal: CancellationSignal, originalErr: String) {
+        runCatching {
+            val fallbackPrompt = BiometricPrompt.Builder(this)
+                .setTitle("解锁 Igonso")
+                .setSubtitle("请使用设备锁屏密码解锁")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                .build()
+            fallbackPrompt.authenticate(
+                signal,
+                mainExecutor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                        appVm.isAppLocked.value = false
+                        appVm.lockErrorMessage.value = ""
+                        consumePendingExternalIntentIfUnlocked()
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                        if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL || !canUseDeviceAuthentication()) {
                             appVm.isAppLocked.value = false
                             appVm.lockErrorMessage.value = ""
                             consumePendingExternalIntentIfUnlocked()
+                        } else if (errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
+                            errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                        ) {
+                            appVm.lockErrorMessage.value = errString?.toString().orEmpty()
                         }
-
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
-                            if (errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
-                                errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED
-                            ) {
-                                appVm.lockErrorMessage.value = errString?.toString().orEmpty()
-                            }
-                        }
-                    },
-                )
-            }.onFailure {
-                appVm.lockErrorMessage.value = "生物识别调用失败，请重试（${t.message ?: "ROM 错误"}）"
-            }
+                    }
+                },
+            )
+        }.onFailure {
+            appVm.lockErrorMessage.value = "生物识别调用失败，请重试（${originalErr.ifBlank { "ROM 错误" }}）"
         }
     }
 

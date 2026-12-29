@@ -43,36 +43,43 @@ class IgonsoAndroidEngineInstrumentedTest {
     fun settingsStoreAndAndroidPageDecoderWorkOnDevice() = runBlocking {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val engine = IgonsoEngine(ctx)
-
-        val expectedCfg = EhNetworkConfig(
-            site = EhSite.EX_HENTAI,
-            routingMode = EhRoutingMode.SPLIT_CONTROL_PROXY_HATH_DIRECT,
-            proxy = EhProxyConfig(EhProxyType.SOCKS5, "127.0.0.1", 10808),
-            dohEnabled = true,
-            dohServerId = "alidns",
-            customHostIps = mapOf("exhentai.org" to listOf("178.175.128.252")),
-        )
-        engine.updateNetworkConfig(expectedCfg)
-        val reloaded = engine.settings.loadNetworkConfig()
-        assertEquals(EhSite.EX_HENTAI, reloaded.site)
-        assertEquals(EhRoutingMode.SPLIT_CONTROL_PROXY_HATH_DIRECT, reloaded.routingMode)
-        assertEquals("10808", reloaded.proxy.port.toString())
-        assertEquals(listOf("178.175.128.252"), reloaded.customHostIps["exhentai.org"])
-
-        engine.updateAuthCookie(EhAuthCookie("999", "passhash", "ig_val"))
-        assertTrue(engine.settings.loadAuthCookie().hasExAccess)
-
-        // Verify ImageDecoder high-res hardware decoding on a synthetic 600x800 PNG
+        val prevCfg = engine.settings.loadNetworkConfig()
+        val prevCookie = engine.settings.loadAuthCookie()
         val tempImg = File(ctx.cacheDir, "test_decode_page.png")
-        val srcBmp = Bitmap.createBitmap(600, 800, Bitmap.Config.ARGB_8888)
-        FileOutputStream(tempImg).use { srcBmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
-        srcBmp.recycle()
 
-        val decoded = engine.decodeReaderMedia(12345L, 1, tempImg)
-        assertNotNull(decoded)
-        assertNotNull(decoded?.bitmap)
-        assertEquals(600, decoded!!.sourceWidth)
-        assertEquals(800, decoded.sourceHeight)
-        tempImg.delete()
+        try {
+            val expectedCfg = EhNetworkConfig(
+                site = EhSite.EX_HENTAI,
+                routingMode = EhRoutingMode.SPLIT_CONTROL_PROXY_HATH_DIRECT,
+                proxy = EhProxyConfig(EhProxyType.SOCKS5, "127.0.0.1", 10808),
+                dohEnabled = true,
+                dohServerId = "alidns",
+                customHostIps = mapOf("exhentai.org" to listOf("178.175.128.252")),
+            )
+            engine.updateNetworkConfig(expectedCfg)
+            val reloaded = engine.settings.loadNetworkConfig()
+            assertEquals(EhSite.EX_HENTAI, reloaded.site)
+            assertEquals(EhRoutingMode.SPLIT_CONTROL_PROXY_HATH_DIRECT, reloaded.routingMode)
+            assertEquals("10808", reloaded.proxy.port.toString())
+            assertEquals(listOf("178.175.128.252"), reloaded.customHostIps["exhentai.org"])
+
+            engine.updateAuthCookie(EhAuthCookie("999", "passhash", "ig_val"))
+            assertTrue(engine.settings.loadAuthCookie().hasExAccess)
+
+            // Verify ImageDecoder high-res hardware decoding on a synthetic 600x800 PNG
+            val srcBmp = Bitmap.createBitmap(600, 800, Bitmap.Config.ARGB_8888)
+            FileOutputStream(tempImg).use { srcBmp.compress(Bitmap.CompressFormat.PNG, 90, it) }
+            srcBmp.recycle()
+
+            val decoded = engine.decodeReaderMedia(12345L, 1, tempImg)
+            assertNotNull(decoded)
+            assertNotNull(decoded?.bitmap)
+            assertEquals(600, decoded!!.sourceWidth)
+            assertEquals(800, decoded.sourceHeight)
+        } finally {
+            tempImg.delete()
+            engine.updateNetworkConfig(prevCfg)
+            engine.updateAuthCookie(prevCookie)
+        }
     }
 }

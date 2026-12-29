@@ -226,6 +226,11 @@ class IgonsoSettingsStore(context: Context) {
     private var cachedBlockedTags: List<String>? = null
     private var cachedSearchHistory: List<String>? = null
     private var cachedPageBookmarks: List<PageBookmark>? = null
+    private var dirtyReadHistory = false
+    private var dirtyReadProgress = false
+    private var dirtyPageBookmarks = false
+    private var dirtyGalleryReaderModes = false
+    private var dirtySearchHistory = false
     private val ioScheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "igonso-prefs-io").apply { isDaemon = true }
     }
@@ -318,9 +323,16 @@ class IgonsoSettingsStore(context: Context) {
         if (saved) {
             clearLegacyPlaintextCookie()
         } else {
+            // Delete any older ciphertext first so stale encrypted cookies cannot resurrect on next launch!
+            encryptedCookieStore.delete()
             // Emergency fallback if Keystore fails on an exotic ROM: keep login working instead of silent loss
             prefs.edit().applyAuthCookie(cookie).apply()
         }
+    }
+
+    /** Non-blocking cookie persistence for OkHttp Set-Cookie callbacks and UI-thread updates. */
+    fun saveAuthCookieAsync(cookie: EhAuthCookie) {
+        ioScheduler.execute { saveAuthCookie(cookie) }
     }
 
     private fun hasLegacyPlaintextCookie(): Boolean =
@@ -631,18 +643,28 @@ class IgonsoSettingsStore(context: Context) {
             val base = loadSearchHistory()
             (listOf(clean) + base.filterNot { it.equals(clean, ignoreCase = true) }).take(20).also {
                 cachedSearchHistory = it
+                dirtySearchHistory = true
             }
         }
         ioScheduler.execute {
-            val latest = synchronized(historyLock) { cachedSearchHistory ?: next }
+            val latest = synchronized(historyLock) {
+                dirtySearchHistory = false
+                cachedSearchHistory ?: next
+            }
             prefs.edit().putString(KEY_SEARCH_HISTORY, latest.joinToString("\n")).apply()
         }
         return next
     }
 
     fun clearSearchHistory() {
-        synchronized(historyLock) { cachedSearchHistory = emptyList() }
-        ioScheduler.execute { prefs.edit().remove(KEY_SEARCH_HISTORY).apply() }
+        synchronized(historyLock) {
+            cachedSearchHistory = emptyList()
+            dirtySearchHistory = true
+        }
+        ioScheduler.execute {
+            synchronized(historyLock) { dirtySearchHistory = false }
+            prefs.edit().remove(KEY_SEARCH_HISTORY).apply()
+        }
     }
 
     fun loadReadHistory(): List<ReadHistoryEntry> = synchronized(historyLock) {
@@ -715,6 +737,7 @@ class IgonsoSettingsStore(context: Context) {
             if (map.size > MAX_READ_PROGRESS) {
                 cachedReadProgress = trimProgressMap(map)
             }
+            dirtyReadProgress = true
         }
         scheduleReadHistoryFlush()
     }
@@ -735,25 +758,32 @@ class IgonsoSettingsStore(context: Context) {
     fun saveGalleryReaderMode(gid: Long, modeName: String) {
         if (gid <= 0L) return
         val clean = sanitizeReaderMode(modeName)
-        val snapshot = synchronized(historyLock) {
+        synchronized(historyLock) {
             val map = loadAllGalleryReaderModesMap()
             map[gid] = GalleryReaderModeDto(clean, System.currentTimeMillis())
-            val trimmed = trimReaderModesMap(map)
-            cachedGalleryReaderModes = trimmed
-            LinkedHashMap(trimmed)
+            cachedGalleryReaderModes = trimReaderModesMap(map)
+            dirtyGalleryReaderModes = true
         }
         ioScheduler.execute {
+            val snapshot = synchronized(historyLock) {
+                dirtyGalleryReaderModes = false
+                cachedGalleryReaderModes?.let { LinkedHashMap(it) }
+            } ?: return@execute
             galleryReaderModesStore.write(StoreEnvelope(1, System.currentTimeMillis(), snapshot))
         }
     }
 
     fun clearGalleryReaderMode(gid: Long) {
-        val snapshot = synchronized(historyLock) {
+        synchronized(historyLock) {
             val map = loadAllGalleryReaderModesMap()
             if (map.remove(gid) == null) return
-            LinkedHashMap(map)
+            dirtyGalleryReaderModes = true
         }
         ioScheduler.execute {
+            val snapshot = synchronized(historyLock) {
+                dirtyGalleryReaderModes = false
+                cachedGalleryReaderModes?.let { LinkedHashMap(it) }
+            } ?: return@execute
             galleryReaderModesStore.write(StoreEnvelope(1, System.currentTimeMillis(), snapshot))
         }
     }
@@ -774,6 +804,8 @@ class IgonsoSettingsStore(context: Context) {
             if (prog.size > MAX_READ_PROGRESS) {
                 cachedReadProgress = trimProgressMap(prog)
             }
+            dirtyReadHistory = true
+            dirtyReadProgress = true
             next
         }
         scheduleReadHistoryFlush()
@@ -782,7 +814,10 @@ class IgonsoSettingsStore(context: Context) {
 
     fun removeReadHistory(gid: Long): List<ReadHistoryEntry> {
         val updated = synchronized(historyLock) {
-            loadReadHistory().filterNot { it.gid == gid }.also { cachedReadHistory = it }
+            loadReadHistory().filterNot { it.gid == gid }.also {
+                cachedReadHistory = it
+                dirtyReadHistory = true
+            }
         }
         flushPendingWrites(sync = false)
         return updated
@@ -791,6 +826,7 @@ class IgonsoSettingsStore(context: Context) {
     fun clearReadHistory() {
         synchronized(historyLock) {
             cachedReadHistory = emptyList()
+            dirtyReadHistory = false
             pendingReadHistoryFlush?.cancel(false)
             pendingReadHistoryFlush = null
         }
@@ -845,10 +881,14 @@ class IgonsoSettingsStore(context: Context) {
                 (listOf(bookmark.copy(createdAtMs = System.currentTimeMillis())) + base).take(MAX_PAGE_BOOKMARKS)
             }
             cachedPageBookmarks = next
+            dirtyPageBookmarks = true
             next
         }
         ioScheduler.execute {
-            val latest = synchronized(historyLock) { cachedPageBookmarks ?: updated }
+            val latest = synchronized(historyLock) {
+                dirtyPageBookmarks = false
+                cachedPageBookmarks ?: updated
+            }
             pageBookmarksStore.write(StoreEnvelope(1, System.currentTimeMillis(), latest.map(PageBookmarkDto::fromDomain)))
         }
         return added to updated
@@ -858,17 +898,24 @@ class IgonsoSettingsStore(context: Context) {
         val updated = synchronized(historyLock) {
             loadPageBookmarks().filterNot { it.gid == gid && it.pageIndex == pageIndex }.also {
                 cachedPageBookmarks = it
+                dirtyPageBookmarks = true
             }
         }
         ioScheduler.execute {
-            val latest = synchronized(historyLock) { cachedPageBookmarks ?: updated }
+            val latest = synchronized(historyLock) {
+                dirtyPageBookmarks = false
+                cachedPageBookmarks ?: updated
+            }
             pageBookmarksStore.write(StoreEnvelope(1, System.currentTimeMillis(), latest.map(PageBookmarkDto::fromDomain)))
         }
         return updated
     }
 
     fun clearPageBookmarks() {
-        synchronized(historyLock) { cachedPageBookmarks = emptyList() }
+        synchronized(historyLock) {
+            cachedPageBookmarks = emptyList()
+            dirtyPageBookmarks = false
+        }
         ioScheduler.execute {
             pageBookmarksStore.write(StoreEnvelope(1, System.currentTimeMillis(), emptyList()))
             prefs.edit().remove(KEY_PAGE_BOOKMARKS).apply()
@@ -908,21 +955,47 @@ class IgonsoSettingsStore(context: Context) {
     }
 
     /**
-     * Flushes any debounced reading history, progress, bookmarks, reader modes & search history to disk.
-     * Pass `sync = true` from `Activity.onStop()` so rapid background kills never lose the last page!
+     * Flushes any dirty debounced stores to disk on the serialized `ioScheduler` thread.
+     * Pass `sync = true` from `Activity.onStop()` to wait briefly (bounded) for dirty writes without stalling clean stops!
      */
     fun flushPendingWrites(sync: Boolean = false) {
-        synchronized(historyLock) {
+        val anyDirty = synchronized(historyLock) {
             pendingReadHistoryFlush?.cancel(false)
             pendingReadHistoryFlush = null
+            dirtyReadHistory || dirtyReadProgress || dirtyPageBookmarks || dirtyGalleryReaderModes || dirtySearchHistory
         }
-        val writeBlock = {
+        if (!anyDirty) return
+
+        val writeBlock = Runnable {
             val now = System.currentTimeMillis()
-            val readSnap = synchronized(historyLock) { cachedReadHistory }
-            val progSnap = synchronized(historyLock) { cachedReadProgress?.let { LinkedHashMap(it) } }
-            val bmSnap = synchronized(historyLock) { cachedPageBookmarks }
-            val modeSnap = synchronized(historyLock) { cachedGalleryReaderModes?.let { LinkedHashMap(it) } }
-            val searchSnap = synchronized(historyLock) { cachedSearchHistory }
+            var readSnap: List<ReadHistoryEntry>? = null
+            var progSnap: LinkedHashMap<Long, GalleryReadProgressDto>? = null
+            var bmSnap: List<PageBookmark>? = null
+            var modeSnap: LinkedHashMap<Long, GalleryReaderModeDto>? = null
+            var searchSnap: List<String>? = null
+
+            synchronized(historyLock) {
+                if (dirtyReadHistory) {
+                    readSnap = cachedReadHistory
+                    dirtyReadHistory = false
+                }
+                if (dirtyReadProgress) {
+                    progSnap = cachedReadProgress?.let { LinkedHashMap(it) }
+                    dirtyReadProgress = false
+                }
+                if (dirtyPageBookmarks) {
+                    bmSnap = cachedPageBookmarks
+                    dirtyPageBookmarks = false
+                }
+                if (dirtyGalleryReaderModes) {
+                    modeSnap = cachedGalleryReaderModes?.let { LinkedHashMap(it) }
+                    dirtyGalleryReaderModes = false
+                }
+                if (dirtySearchHistory) {
+                    searchSnap = cachedSearchHistory
+                    dirtySearchHistory = false
+                }
+            }
 
             readSnap?.let {
                 readHistoryStore.write(StoreEnvelope(1, now, it.map(ReadHistoryEntryDto::fromDomain)))
@@ -942,9 +1015,9 @@ class IgonsoSettingsStore(context: Context) {
             }
         }
         if (sync) {
-            writeBlock()
+            runCatching { ioScheduler.submit(writeBlock).get(1_500L, TimeUnit.MILLISECONDS) }
         } else {
-            ioScheduler.execute { writeBlock() }
+            ioScheduler.execute(writeBlock)
         }
     }
 
@@ -953,8 +1026,18 @@ class IgonsoSettingsStore(context: Context) {
             pendingReadHistoryFlush?.cancel(false)
             pendingReadHistoryFlush = ioScheduler.schedule({
                 val now = System.currentTimeMillis()
-                val readSnap = synchronized(historyLock) { cachedReadHistory }
-                val progSnap = synchronized(historyLock) { cachedReadProgress?.let { LinkedHashMap(it) } }
+                var readSnap: List<ReadHistoryEntry>? = null
+                var progSnap: LinkedHashMap<Long, GalleryReadProgressDto>? = null
+                synchronized(historyLock) {
+                    if (dirtyReadHistory) {
+                        readSnap = cachedReadHistory
+                        dirtyReadHistory = false
+                    }
+                    if (dirtyReadProgress) {
+                        progSnap = cachedReadProgress?.let { LinkedHashMap(it) }
+                        dirtyReadProgress = false
+                    }
+                }
                 readSnap?.let {
                     readHistoryStore.write(StoreEnvelope(1, now, it.map(ReadHistoryEntryDto::fromDomain)))
                 }

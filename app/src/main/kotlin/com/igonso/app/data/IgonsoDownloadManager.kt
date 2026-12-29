@@ -497,7 +497,7 @@ class IgonsoDownloadManager(
                 // Save cover locally atomically for offline bookshelf
                 val coverFile = File(dir, "cover.img")
                 if (task.coverUrl.isNotBlank() && !coverFile.exists()) {
-                    runCatching {
+                    try {
                         val coverBytes = apiClient.fetchCoverBytes(task.coverUrl)
                         if (coverBytes.size > 64) {
                             val tmpCover = File(dir, "cover.tmp")
@@ -508,13 +508,16 @@ class IgonsoDownloadManager(
                             }
                             cachedDiskBytes.addAndGet(coverFile.length())
                         }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
                     }
                 }
 
                 var effectiveTotal = task.totalPages.coerceAtLeast(1)
                 var abortedReason: String? = null
                 try {
-                    runCatching {
+                    try {
                         val existingDetail = loadOfflineDetail(task.gid)
                         val freshDetail = apiClient.fetchGalleryDetail(task.gid, task.token, previewPage = 0)
                         val mergedTokens = LinkedHashMap<Int, com.igonso.eh.model.PageTokenEntry>().apply {
@@ -529,6 +532,9 @@ class IgonsoDownloadManager(
                             effectiveTotal = freshTotal
                             updateTask(task.gid, flushImmediately = false) { it.copy(totalPages = effectiveTotal) }
                         }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
                     }
 
                     val completedCounter = AtomicInteger(countDownloadedPages(dir, effectiveTotal))

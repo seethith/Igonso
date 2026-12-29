@@ -169,6 +169,16 @@ fun DetailScreen(
         controller.openGalleryDetail(gid, token, fallbackCoverUrl = initialCoverUrl)
     }
 
+    // Refresh detail automatically if user logs in/out or switches site while this DetailScreen is on the back stack
+    var lastAuthSiteContext by remember(gid) { mutableStateOf(labState.authCookie.memberId to labState.config.site) }
+    LaunchedEffect(labState.authCookie.memberId, labState.config.site) {
+        val cur = labState.authCookie.memberId to labState.config.site
+        if (cur != lastAuthSiteContext) {
+            lastAuthSiteContext = cur
+            controller.openGalleryDetail(gid, token, fallbackCoverUrl = initialCoverUrl, forceRefresh = true)
+        }
+    }
+
     // Auto-dismiss transient action banners after 3.5s (preserve offline indicator banner)
     LaunchedEffect(state.actionBanner, state.isOfflineSnapshot) {
         if (state.actionBanner.isNotBlank() && !state.isOfflineSnapshot) {

@@ -500,15 +500,18 @@ fun ReaderScreen(
                 pageCount = { spreads.size.coerceAtLeast(1) },
             )
             val currentSpreads by rememberUpdatedState(spreads)
+            var anchoredSpreads by remember(state.gid) { mutableStateOf(spreads) }
             var spreadPinching by remember { mutableStateOf(false) }
 
             // Re-anchor spreadPagerState whenever dynamically detected wide pages shift spread indices!
+            // Gate focus reporting via `anchoredSpreads` so intermediate recomposition cannot overwrite `currentPage` backwards.
             LaunchedEffect(spreads) {
                 val anchorPage = state.currentPage
                 val anchoredSpread = spreads.indexOfFirst { anchorPage in it }
                 if (anchoredSpread >= 0 && spreadPagerState.currentPage != anchoredSpread) {
                     spreadPagerState.scrollToPage(anchoredSpread)
                 }
+                anchoredSpreads = spreads
             }
 
             LaunchedEffect(spreadPagerState) {
@@ -556,11 +559,12 @@ fun ReaderScreen(
 
             LaunchedEffect(spreadPagerState, state.gid) {
                 snapshotFlow {
-                    val s = currentSpreads.getOrNull(spreadPagerState.currentPage)
-                    s ?: listOf(1)
+                    if (anchoredSpreads !== currentSpreads) return@snapshotFlow null
+                    currentSpreads.getOrNull(spreadPagerState.currentPage) ?: listOf(1)
                 }
                     .distinctUntilChanged()
                     .collect { pagesInSpread ->
+                        if (pagesInSpread == null) return@collect
                         spreadPinching = false
                         pagesInSpread.firstOrNull()?.let { controller.onReaderPageFocused(it) }
                         pagesInSpread.drop(1).forEach { second -> controller.ensureReaderPageLoaded(second) }
@@ -865,9 +869,9 @@ fun ReaderScreen(
                                         webtoonOffsetX = (webtoonOffsetX + panChange.x).coerceIn(-maxX, maxX)
                                         event.changes.forEach { if (it.pressed) it.consume() }
                                     } else if (abs(panChange.y) > 0.5f) {
-                                        // Dampen vertical scroll by 1/webtoonScale so zoomed webtoon pans at natural 1:1 finger speed!
+                                        // Synchronous 1/scale raw scroll delta: natural 1:1 zoomed speed with zero coroutine churn!
                                         val scaledDeltaY = -panChange.y / webtoonScale
-                                        uiScope.launch { listState.scrollBy(scaledDeltaY) }
+                                        listState.dispatchRawDelta(scaledDeltaY)
                                         event.changes.forEach { if (it.pressed) it.consume() }
                                     }
                                 }

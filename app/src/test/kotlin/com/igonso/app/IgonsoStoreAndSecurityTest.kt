@@ -141,4 +141,33 @@ class IgonsoStoreAndSecurityTest {
         assertEquals(listOf(IgonsoRoute.MainTabs), IgonsoRouteSerializer.decode("{broken"))
         assertEquals(listOf(IgonsoRoute.MainTabs), IgonsoRouteSerializer.decode(null))
     }
+
+    @Test
+    fun `encrypted cookie store preserves ciphertext on transient keystore IPC failure`() {
+        val dir = Files.createTempDirectory("igonso_cookie_ipc_test").toFile()
+        try {
+            val file = File(dir, "auth_cookie.enc.json")
+            val realCipher = JcaAesGcmCookieCipher()
+            val secretCookie = EhAuthCookie(memberId = "54321", passHash = "keepme123", igneous = "ig999")
+            assertTrue(EncryptedCookieStore(file, realCipher).save(secretCookie))
+
+            var resetCalled = false
+            val flakyCipher = object : com.igonso.app.data.store.CookieCipher {
+                override fun encrypt(plain: ByteArray, aad: ByteArray) = realCipher.encrypt(plain, aad)
+                override fun decrypt(payload: com.igonso.app.data.store.EncryptedPayload, aad: ByteArray): ByteArray {
+                    throw IllegalStateException("Transient keystore binder timeout")
+                }
+                override fun resetKey() {
+                    resetCalled = true
+                }
+            }
+            val flakyStore = EncryptedCookieStore(file, flakyCipher)
+            assertNull(flakyStore.load())
+            assertTrue("Transient IPC error must not delete ciphertext", file.exists())
+            assertFalse("Transient IPC error must not reset Keystore key", resetCalled)
+            assertEquals(secretCookie, EncryptedCookieStore(file, realCipher).load())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
