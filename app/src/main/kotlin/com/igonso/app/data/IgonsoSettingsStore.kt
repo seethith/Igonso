@@ -6,6 +6,15 @@ import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.reflect.TypeToken
+import com.igonso.app.data.store.AtomicJsonFileStore
+import com.igonso.app.data.store.BrowseSnapshotDto
+import com.igonso.app.data.store.EncryptedCookieStore
+import com.igonso.app.data.store.GalleryReadProgressDto
+import com.igonso.app.data.store.GalleryReaderModeDto
+import com.igonso.app.data.store.GallerySummaryDto
+import com.igonso.app.data.store.PageBookmarkDto
+import com.igonso.app.data.store.ReadHistoryEntryDto
+import com.igonso.app.data.store.StoreEnvelope
 import com.igonso.eh.model.EhAuthCookie
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.EhNetworkConfig
@@ -16,6 +25,9 @@ import com.igonso.eh.model.EhSite
 import com.igonso.eh.model.GallerySummary
 import com.igonso.eh.model.SearchTab
 import com.igonso.eh.tags.EhCommentFilter
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -82,6 +94,7 @@ data class IgonsoUiPrefs(
     val readerBrightness: Float = -1f, // -1f = follow system, 0.02f..1.0f = manual
     val readerBgMode: String = "BLACK", // BLACK | DARK_GRAY | SEPIA_DARK
     val autoScrollSpeed: Int = 4, // 1..10
+    val showReaderTelemetry: Boolean = false, // Geek H@H node/latency subtitle in Reader HUD
 )
 
 object CustomHostsParser {
@@ -175,11 +188,42 @@ class IgonsoSettingsStore(context: Context) {
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences("igonso_settings", Context.MODE_PRIVATE)
     private val gson = Gson()
-    private val browseSnapshotFile = File(appContext.cacheDir, "browse_snapshot_v1.json")
+    private val storeDir = File(appContext.filesDir, "store").apply { mkdirs() }
 
-    // In-memory history & bookmark caches + single-thread debounced disk persistence (zero Main-thread Gson on page swipe!)
+    // Crash-safe independent kotlinx.serialization atomic JSON stores (immune to Gson Unsafe NPE on upgrades!)
+    private val readHistoryStore = AtomicJsonFileStore(
+        File(storeDir, "read_history.json"),
+        StoreEnvelope.serializer(ListSerializer(ReadHistoryEntryDto.serializer())),
+    )
+    private val readProgressStore = AtomicJsonFileStore(
+        File(storeDir, "read_progress.json"),
+        StoreEnvelope.serializer(MapSerializer(Long.serializer(), GalleryReadProgressDto.serializer())),
+    )
+    private val pageBookmarksStore = AtomicJsonFileStore(
+        File(storeDir, "page_bookmarks.json"),
+        StoreEnvelope.serializer(ListSerializer(PageBookmarkDto.serializer())),
+    )
+    private val blockedTagsStore = AtomicJsonFileStore(
+        File(storeDir, "blocked_tags.json"),
+        StoreEnvelope.serializer(ListSerializer(String.serializer())),
+    )
+    private val galleryReaderModesStore = AtomicJsonFileStore(
+        File(storeDir, "gallery_reader_modes.json"),
+        StoreEnvelope.serializer(MapSerializer(Long.serializer(), GalleryReaderModeDto.serializer())),
+    )
+    private val browseSnapshotStore = AtomicJsonFileStore(
+        File(appContext.cacheDir, "browse_snapshot_v2.json"),
+        BrowseSnapshotDto.serializer(),
+    )
+    private val legacyBrowseSnapshotFile = File(appContext.cacheDir, "browse_snapshot_v1.json")
+    private val encryptedCookieStore = EncryptedCookieStore(File(storeDir, "auth_cookie.enc.json"))
+
+    // In-memory caches + serialized background disk persistence (zero Main-thread I/O on page swipe!)
     private val historyLock = Any()
     private var cachedReadHistory: List<ReadHistoryEntry>? = null
+    private var cachedReadProgress: LinkedHashMap<Long, GalleryReadProgressDto>? = null
+    private var cachedGalleryReaderModes: LinkedHashMap<Long, GalleryReaderModeDto>? = null
+    private var cachedBlockedTags: List<String>? = null
     private var cachedSearchHistory: List<String>? = null
     private var cachedPageBookmarks: List<PageBookmark>? = null
     private val ioScheduler = Executors.newSingleThreadScheduledExecutor { r ->
@@ -246,16 +290,54 @@ class IgonsoSettingsStore(context: Context) {
             .putString(KEY_CUSTOM_HOSTS, CustomHostsParser.format(config.customHostIps))
             .putString(KEY_BASE_OVERRIDE, config.baseUrlOverride.orEmpty())
 
-    fun loadAuthCookie(): EhAuthCookie = EhAuthCookie(
-        memberId = prefs.getString(KEY_COOKIE_MEMBER, "").orEmpty(),
-        passHash = prefs.getString(KEY_COOKIE_PASS, "").orEmpty(),
-        igneous = prefs.getString(KEY_COOKIE_IGNEOUS, "").orEmpty(),
-        sk = prefs.getString(KEY_COOKIE_SK, "").orEmpty(),
-        uconfig = prefs.getString(KEY_COOKIE_UCONFIG, "").orEmpty(),
-    )
+    fun loadAuthCookie(): EhAuthCookie {
+        encryptedCookieStore.load()?.let { encrypted ->
+            // Clean up any leftover legacy plaintext keys if already migrated
+            if (hasLegacyPlaintextCookie()) {
+                clearLegacyPlaintextCookie()
+            }
+            return encrypted
+        }
+        if (!hasLegacyPlaintextCookie()) return EhAuthCookie()
+        val legacy = EhAuthCookie(
+            memberId = prefs.getString(KEY_COOKIE_MEMBER, "").orEmpty(),
+            passHash = prefs.getString(KEY_COOKIE_PASS, "").orEmpty(),
+            igneous = prefs.getString(KEY_COOKIE_IGNEOUS, "").orEmpty(),
+            sk = prefs.getString(KEY_COOKIE_SK, "").orEmpty(),
+            uconfig = prefs.getString(KEY_COOKIE_UCONFIG, "").orEmpty(),
+        )
+        // Lossless auto-upgrade: encrypt -> read back & verify -> ONLY then clear legacy plaintext keys
+        if (encryptedCookieStore.save(legacy) && encryptedCookieStore.load() == legacy) {
+            clearLegacyPlaintextCookie()
+        }
+        return legacy
+    }
 
     fun saveAuthCookie(cookie: EhAuthCookie) {
-        prefs.edit().applyAuthCookie(cookie).apply()
+        val saved = encryptedCookieStore.save(cookie)
+        if (saved) {
+            clearLegacyPlaintextCookie()
+        } else {
+            // Emergency fallback if Keystore fails on an exotic ROM: keep login working instead of silent loss
+            prefs.edit().applyAuthCookie(cookie).apply()
+        }
+    }
+
+    private fun hasLegacyPlaintextCookie(): Boolean =
+        prefs.contains(KEY_COOKIE_MEMBER) ||
+            prefs.contains(KEY_COOKIE_PASS) ||
+            prefs.contains(KEY_COOKIE_IGNEOUS) ||
+            prefs.contains(KEY_COOKIE_SK) ||
+            prefs.contains(KEY_COOKIE_UCONFIG)
+
+    private fun clearLegacyPlaintextCookie() {
+        prefs.edit()
+            .remove(KEY_COOKIE_MEMBER)
+            .remove(KEY_COOKIE_PASS)
+            .remove(KEY_COOKIE_IGNEOUS)
+            .remove(KEY_COOKIE_SK)
+            .remove(KEY_COOKIE_UCONFIG)
+            .commit()
     }
 
     private fun SharedPreferences.Editor.applyAuthCookie(cookie: EhAuthCookie): SharedPreferences.Editor =
@@ -272,8 +354,7 @@ class IgonsoSettingsStore(context: Context) {
     }
 
     fun loadUiPrefs(): IgonsoUiPrefs {
-        val blockedRaw = prefs.getString(KEY_BLOCKED_TAGS, "").orEmpty()
-        val blocked = blockedRaw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val blocked = loadBlockedTags()
         val commentKeywords = if (prefs.contains(KEY_COMMENT_FILTER)) {
             val raw = prefs.getString(KEY_COMMENT_FILTER, "").orEmpty()
             EhCommentFilter.normalizeKeywords(raw.split('\n'))
@@ -299,18 +380,47 @@ class IgonsoSettingsStore(context: Context) {
             readerBrightness = sanitizeReaderBrightness(prefs.getFloat(KEY_READER_BRIGHTNESS, -1f)),
             readerBgMode = sanitizeReaderBgMode(prefs.getString(KEY_READER_BG_MODE, "BLACK")),
             autoScrollSpeed = prefs.getInt(KEY_AUTO_SCROLL_SPEED, 4).coerceIn(1, 10),
+            showReaderTelemetry = prefs.getBoolean(KEY_SHOW_READER_TELEMETRY, false),
         )
     }
 
     fun saveUiPrefs(ui: IgonsoUiPrefs) {
+        val cleanBlocked = ui.blockedTags.map(::stripNewlines).filter { it.isNotEmpty() }.distinct()
+        synchronized(historyLock) { cachedBlockedTags = cleanBlocked }
+        ioScheduler.execute {
+            val latest = synchronized(historyLock) { cachedBlockedTags ?: cleanBlocked }
+            blockedTagsStore.write(StoreEnvelope(1, System.currentTimeMillis(), latest))
+        }
         prefs.edit().applyUiPrefs(ui).apply()
+    }
+
+    private fun loadBlockedTags(): List<String> = synchronized(historyLock) {
+        cachedBlockedTags ?: run {
+            val fromFile = blockedTagsStore.readOrNull()?.data
+            val resolved = if (fromFile != null) {
+                if (prefs.contains(KEY_BLOCKED_TAGS)) {
+                    prefs.edit().remove(KEY_BLOCKED_TAGS).apply()
+                }
+                fromFile.map(::stripNewlines).filter { it.isNotEmpty() }.distinct()
+            } else if (prefs.contains(KEY_BLOCKED_TAGS)) {
+                val legacy = prefs.getString(KEY_BLOCKED_TAGS, "").orEmpty()
+                    .split('\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                if (blockedTagsStore.write(StoreEnvelope(1, System.currentTimeMillis(), legacy))) {
+                    prefs.edit().remove(KEY_BLOCKED_TAGS).apply()
+                }
+                legacy
+            } else {
+                emptyList()
+            }
+            cachedBlockedTags = resolved
+            resolved
+        }
     }
 
     private fun SharedPreferences.Editor.applyUiPrefs(ui: IgonsoUiPrefs): SharedPreferences.Editor =
         putInt(KEY_GRID_COLUMNS, ui.gridColumns.coerceIn(2, 3))
             .putBoolean(KEY_ONLY_CHINESE, ui.onlyChinese)
             .putBoolean(KEY_HIDE_AI, ui.hideAi)
-            .putString(KEY_BLOCKED_TAGS, ui.blockedTags.map(::stripNewlines).filter { it.isNotEmpty() }.distinct().joinToString("\n"))
             .putString(KEY_COMMENT_FILTER, EhCommentFilter.normalizeKeywords(ui.commentFilterKeywords.map(::stripNewlines)).joinToString("\n"))
             .putString(KEY_READER_MODE, sanitizeReaderMode(ui.readerModeName))
             .putBoolean(KEY_KEEP_SCREEN_ON, ui.keepScreenOn)
@@ -325,6 +435,7 @@ class IgonsoSettingsStore(context: Context) {
             .putFloat(KEY_READER_BRIGHTNESS, sanitizeReaderBrightness(ui.readerBrightness))
             .putString(KEY_READER_BG_MODE, sanitizeReaderBgMode(ui.readerBgMode))
             .putInt(KEY_AUTO_SCROLL_SPEED, ui.autoScrollSpeed.coerceIn(1, 10))
+            .putBoolean(KEY_SHOW_READER_TELEMETRY, ui.showReaderTelemetry)
 
     fun loadTagDbUpdatedAtMs(): Long = prefs.getLong(KEY_TAG_DB_UPDATED_AT, 0L)
 
@@ -342,6 +453,8 @@ class IgonsoSettingsStore(context: Context) {
         root.add("uiPrefs", gson.toJsonTree(loadUiPrefs()))
         root.add("searchHistory", gson.toJsonTree(loadSearchHistory()))
         root.add("readHistory", gson.toJsonTree(loadReadHistory()))
+        root.add("readProgress", gson.toJsonTree(loadAllReadProgressMap().mapKeys { it.key.toString() }))
+        root.add("galleryReaderModes", gson.toJsonTree(loadAllGalleryReaderModesMap().mapKeys { it.key.toString() }))
         root.add("pageBookmarks", gson.toJsonTree(loadPageBookmarks()))
         if (includeAuthCookies) {
             root.add("authCookie", gson.toJsonTree(loadAuthCookie()))
@@ -351,8 +464,8 @@ class IgonsoSettingsStore(context: Context) {
 
     /**
      * Validates and atomically restores a backup JSON file created by [exportBackupJson].
-     * Manually parses every field with null-safe defaults so missing/malformed keys can never
-     * NPE Kotlin non-null properties or leave preferences half-written.
+     * Compatible with both v1 and v2 backup schemas; runs disk writes serialized on [ioScheduler]
+     * so queued background writes can never overwrite restored state.
      */
     fun importBackupJson(rawJson: String): String {
         val root = runCatching { gson.fromJson(rawJson, JsonObject::class.java) }.getOrNull()
@@ -361,7 +474,10 @@ class IgonsoSettingsStore(context: Context) {
         if (schema !in 1..SUPPORTED_SCHEMA_VERSION) {
             throw IllegalArgumentException("不受支持的备份文件版本（schemaVersion=$schema）")
         }
-        val knownKeys = listOf("paletteId", "networkConfig", "uiPrefs", "searchHistory", "readHistory", "pageBookmarks", "authCookie")
+        val knownKeys = listOf(
+            "paletteId", "networkConfig", "uiPrefs", "searchHistory",
+            "readHistory", "readProgress", "galleryReaderModes", "pageBookmarks", "authCookie",
+        )
         if (knownKeys.none { root.has(it) }) {
             throw IllegalArgumentException("备份文件缺少有效配置项")
         }
@@ -377,9 +493,11 @@ class IgonsoSettingsStore(context: Context) {
             editor.applyNetworkConfig(net)
         }
 
+        var newBlockedTags: List<String>? = null
         root.optObject("uiPrefs")?.let { obj ->
             val ui = parseUiPrefsSafe(obj, currentUi)
             editor.applyUiPrefs(ui)
+            newBlockedTags = ui.blockedTags
         }
 
         var newSearchHistory: List<String>? = null
@@ -396,10 +514,47 @@ class IgonsoSettingsStore(context: Context) {
         root.get("readHistory")?.takeIf { it.isJsonArray }?.let { el ->
             val parsed = el.asJsonArray.mapNotNull { item ->
                 if (item.isJsonObject) parseReadHistorySafe(item.asJsonObject) else null
-            }.distinctBy { it.gid }.take(120)
+            }.distinctBy { it.gid }.take(MAX_READ_HISTORY)
             restoredHistory = parsed.size
             newReadHistory = parsed
-            editor.putString(KEY_READ_HISTORY, gson.toJson(parsed))
+        }
+
+        var newReadProgress: LinkedHashMap<Long, GalleryReadProgressDto>? = null
+        root.optObject("readProgress")?.let { obj ->
+            val map = LinkedHashMap<Long, GalleryReadProgressDto>()
+            obj.entrySet().forEach { (k, v) ->
+                val gid = k.toLongOrNull() ?: return@forEach
+                if (gid > 0L && v.isJsonObject) {
+                    val pObj = v.asJsonObject
+                    val lastPage = pObj.optInt("lastPage", 1).coerceAtLeast(1)
+                    val totalPages = pObj.optInt("totalPages", 0).coerceAtLeast(0)
+                    val ts = pObj.optLong("updatedAtMs", System.currentTimeMillis())
+                    map[gid] = GalleryReadProgressDto(lastPage, totalPages, ts)
+                }
+            }
+            newReadProgress = map
+        }
+        if (newReadProgress == null && newReadHistory != null) {
+            val seeded = LinkedHashMap(loadAllReadProgressMap())
+            newReadHistory.forEach { h ->
+                seeded[h.gid] = GalleryReadProgressDto(h.lastPage, h.pages, h.updatedAtMs)
+            }
+            newReadProgress = seeded
+        }
+
+        var newGalleryModes: LinkedHashMap<Long, GalleryReaderModeDto>? = null
+        root.optObject("galleryReaderModes")?.let { obj ->
+            val map = LinkedHashMap<Long, GalleryReaderModeDto>()
+            obj.entrySet().forEach { (k, v) ->
+                val gid = k.toLongOrNull() ?: return@forEach
+                if (gid > 0L && v.isJsonObject) {
+                    val mObj = v.asJsonObject
+                    val mode = sanitizeReaderMode(mObj.optString("modeName"))
+                    val ts = mObj.optLong("updatedAtMs", System.currentTimeMillis())
+                    map[gid] = GalleryReaderModeDto(mode, ts)
+                }
+            }
+            newGalleryModes = map
         }
 
         var restoredBookmarks = 0
@@ -407,13 +562,12 @@ class IgonsoSettingsStore(context: Context) {
         root.get("pageBookmarks")?.takeIf { it.isJsonArray }?.let { el ->
             val parsed = el.asJsonArray.mapNotNull { item ->
                 if (item.isJsonObject) parsePageBookmarkSafe(item.asJsonObject) else null
-            }.distinctBy { it.gid to it.pageIndex }.take(300)
+            }.distinctBy { it.gid to it.pageIndex }.take(MAX_PAGE_BOOKMARKS)
             restoredBookmarks = parsed.size
             newBookmarks = parsed
-            editor.putString(KEY_PAGE_BOOKMARKS, gson.toJson(parsed))
         }
 
-        var restoredCookie = false
+        var restoredCookie: EhAuthCookie? = null
         root.optObject("authCookie")?.let { obj ->
             val cookie = EhAuthCookie(
                 memberId = obj.optString("memberId").orEmpty(),
@@ -423,22 +577,43 @@ class IgonsoSettingsStore(context: Context) {
                 uconfig = obj.optString("uconfig").orEmpty(),
             )
             if (cookie.isLoggedIn) {
-                editor.applyAuthCookie(cookie)
-                restoredCookie = true
+                restoredCookie = cookie
             }
         }
 
-        // Cancel any queued debounced history flush & update RAM BEFORE commit so ioScheduler cannot overwrite!
+        // Update RAM caches first, then drain & run all file/pref commits synchronously on ioScheduler to prevent races!
         synchronized(historyLock) {
             pendingReadHistoryFlush?.cancel(false)
             pendingReadHistoryFlush = null
             newSearchHistory?.let { cachedSearchHistory = it }
+            newBlockedTags?.let { cachedBlockedTags = it }
             newReadHistory?.let { cachedReadHistory = it }
+            newReadProgress?.let { cachedReadProgress = trimProgressMap(it) }
+            newGalleryModes?.let { cachedGalleryReaderModes = trimReaderModesMap(it) }
             newBookmarks?.let { cachedPageBookmarks = it }
         }
-        editor.commit()
+
+        ioScheduler.submit {
+            val now = System.currentTimeMillis()
+            newBlockedTags?.let { blockedTagsStore.write(StoreEnvelope(1, now, it)) }
+            newReadHistory?.let { list ->
+                readHistoryStore.write(StoreEnvelope(1, now, list.map(ReadHistoryEntryDto::fromDomain)))
+            }
+            newReadProgress?.let { map ->
+                readProgressStore.write(StoreEnvelope(1, now, trimProgressMap(map)))
+            }
+            newGalleryModes?.let { map ->
+                galleryReaderModesStore.write(StoreEnvelope(1, now, trimReaderModesMap(map)))
+            }
+            newBookmarks?.let { list ->
+                pageBookmarksStore.write(StoreEnvelope(1, now, list.map(PageBookmarkDto::fromDomain)))
+            }
+            restoredCookie?.let { saveAuthCookie(it) }
+            editor.commit()
+        }.get()
+
         val bmText = if (restoredBookmarks > 0) "、$restoredBookmarks 条书签" else ""
-        return "已恢复设置、筛选词、$restoredHistory 条历史$bmText${if (restoredCookie) "（含登录态）" else ""}"
+        return "已恢复设置、筛选词、$restoredHistory 条历史$bmText${if (restoredCookie != null) "（含登录态）" else ""}"
     }
 
     fun loadSearchHistory(): List<String> = synchronized(historyLock) {
@@ -472,30 +647,134 @@ class IgonsoSettingsStore(context: Context) {
 
     fun loadReadHistory(): List<ReadHistoryEntry> = synchronized(historyLock) {
         cachedReadHistory ?: run {
-            val raw = prefs.getString(KEY_READ_HISTORY, "").orEmpty()
-            val list = if (raw.isBlank()) {
-                emptyList()
+            val fromFile = readHistoryStore.readOrNull()?.data
+            val list = if (fromFile != null) {
+                if (prefs.contains(KEY_READ_HISTORY)) prefs.edit().remove(KEY_READ_HISTORY).apply()
+                fromFile.mapNotNull { it.toDomain() }.distinctBy { it.gid }.take(MAX_READ_HISTORY)
+            } else if (prefs.contains(KEY_READ_HISTORY)) {
+                val raw = prefs.getString(KEY_READ_HISTORY, "").orEmpty()
+                val legacy = if (raw.isBlank()) {
+                    emptyList()
+                } else {
+                    runCatching {
+                        val arr = gson.fromJson(raw, com.google.gson.JsonArray::class.java)
+                        arr?.mapNotNull { el ->
+                            if (el.isJsonObject) parseReadHistorySafe(el.asJsonObject) else null
+                        }.orEmpty()
+                    }.getOrDefault(emptyList())
+                }.distinctBy { it.gid }.take(MAX_READ_HISTORY)
+                if (readHistoryStore.write(StoreEnvelope(1, System.currentTimeMillis(), legacy.map(ReadHistoryEntryDto::fromDomain)))) {
+                    // Seed independent read_progress store from legacy history before dropping old key
+                    val prog = loadAllReadProgressMap()
+                    var seeded = false
+                    legacy.forEach { h ->
+                        if (!prog.containsKey(h.gid)) {
+                            prog[h.gid] = GalleryReadProgressDto(h.lastPage, h.pages, h.updatedAtMs)
+                            seeded = true
+                        }
+                    }
+                    if (seeded) {
+                        readProgressStore.write(StoreEnvelope(1, System.currentTimeMillis(), trimProgressMap(prog)))
+                    }
+                    prefs.edit().remove(KEY_READ_HISTORY).apply()
+                }
+                legacy
             } else {
-                runCatching {
-                    val type = object : TypeToken<List<ReadHistoryEntry>>() {}.type
-                    gson.fromJson<List<ReadHistoryEntry>>(raw, type).orEmpty()
-                }.getOrDefault(emptyList())
+                emptyList()
             }
             cachedReadHistory = list
             list
         }
     }
 
-    fun loadReadProgress(gid: Long): Int =
-        loadReadHistory().firstOrNull { it.gid == gid }?.lastPage ?: 1
+    private fun loadAllReadProgressMap(): LinkedHashMap<Long, GalleryReadProgressDto> = synchronized(historyLock) {
+        cachedReadProgress ?: run {
+            val loaded = readProgressStore.readOrNull()?.data.orEmpty()
+            LinkedHashMap(loaded).also { cachedReadProgress = it }
+        }
+    }
+
+    /** Independent reading progress lookup: never lost even if history > 120 items or user clears history! */
+    fun loadReadProgress(gid: Long): Int = synchronized(historyLock) {
+        loadAllReadProgressMap()[gid]?.lastPage?.coerceAtLeast(1)
+            ?: loadReadHistory().firstOrNull { it.gid == gid }?.lastPage?.coerceAtLeast(1)
+            ?: 1
+    }
+
+    fun recordReadProgress(gid: Long, lastPage: Int, totalPages: Int = 0) {
+        if (gid <= 0L) return
+        val safePage = lastPage.coerceAtLeast(1)
+        synchronized(historyLock) {
+            val map = loadAllReadProgressMap()
+            val prev = map[gid]
+            map[gid] = GalleryReadProgressDto(
+                lastPage = safePage,
+                totalPages = totalPages.coerceAtLeast(prev?.totalPages ?: 0),
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            if (map.size > MAX_READ_PROGRESS) {
+                cachedReadProgress = trimProgressMap(map)
+            }
+        }
+        scheduleReadHistoryFlush()
+    }
+
+    // ---- Per-Gallery Remembered Reader Mode ----
+
+    private fun loadAllGalleryReaderModesMap(): LinkedHashMap<Long, GalleryReaderModeDto> = synchronized(historyLock) {
+        cachedGalleryReaderModes ?: run {
+            val loaded = galleryReaderModesStore.readOrNull()?.data.orEmpty()
+            LinkedHashMap(loaded).also { cachedGalleryReaderModes = it }
+        }
+    }
+
+    fun loadGalleryReaderMode(gid: Long): String? = synchronized(historyLock) {
+        loadAllGalleryReaderModesMap()[gid]?.modeName?.let(::sanitizeReaderMode)
+    }
+
+    fun saveGalleryReaderMode(gid: Long, modeName: String) {
+        if (gid <= 0L) return
+        val clean = sanitizeReaderMode(modeName)
+        val snapshot = synchronized(historyLock) {
+            val map = loadAllGalleryReaderModesMap()
+            map[gid] = GalleryReaderModeDto(clean, System.currentTimeMillis())
+            val trimmed = trimReaderModesMap(map)
+            cachedGalleryReaderModes = trimmed
+            LinkedHashMap(trimmed)
+        }
+        ioScheduler.execute {
+            galleryReaderModesStore.write(StoreEnvelope(1, System.currentTimeMillis(), snapshot))
+        }
+    }
+
+    fun clearGalleryReaderMode(gid: Long) {
+        val snapshot = synchronized(historyLock) {
+            val map = loadAllGalleryReaderModesMap()
+            if (map.remove(gid) == null) return
+            LinkedHashMap(map)
+        }
+        ioScheduler.execute {
+            galleryReaderModesStore.write(StoreEnvelope(1, System.currentTimeMillis(), snapshot))
+        }
+    }
 
     /** O(1) in-memory update + debounced background disk write so swiping pages NEVER blocks Main thread! */
     fun recordReadHistory(entry: ReadHistoryEntry): List<ReadHistoryEntry> {
+        val now = System.currentTimeMillis()
         val updated = synchronized(historyLock) {
             val existing = loadReadHistory().filterNot { it.gid == entry.gid }
-            (listOf(entry.copy(updatedAtMs = System.currentTimeMillis())) + existing).take(120).also {
-                cachedReadHistory = it
+            val next = (listOf(entry.copy(updatedAtMs = now)) + existing).take(MAX_READ_HISTORY)
+            cachedReadHistory = next
+            val prog = loadAllReadProgressMap()
+            prog[entry.gid] = GalleryReadProgressDto(
+                lastPage = entry.lastPage.coerceAtLeast(1),
+                totalPages = entry.pages.coerceAtLeast(prog[entry.gid]?.totalPages ?: 0),
+                updatedAtMs = now,
+            )
+            if (prog.size > MAX_READ_PROGRESS) {
+                cachedReadProgress = trimProgressMap(prog)
             }
+            next
         }
         scheduleReadHistoryFlush()
         return updated
@@ -515,21 +794,38 @@ class IgonsoSettingsStore(context: Context) {
             pendingReadHistoryFlush?.cancel(false)
             pendingReadHistoryFlush = null
         }
-        ioScheduler.execute { prefs.edit().remove(KEY_READ_HISTORY).apply() }
+        ioScheduler.execute {
+            readHistoryStore.write(StoreEnvelope(1, System.currentTimeMillis(), emptyList()))
+            prefs.edit().remove(KEY_READ_HISTORY).apply()
+        }
     }
 
     // ---- Single-Page Bookmarks (Account-free favorite pages) ----
 
     fun loadPageBookmarks(): List<PageBookmark> = synchronized(historyLock) {
         cachedPageBookmarks ?: run {
-            val raw = prefs.getString(KEY_PAGE_BOOKMARKS, "").orEmpty()
-            val list = if (raw.isBlank()) {
-                emptyList()
+            val fromFile = pageBookmarksStore.readOrNull()?.data
+            val list = if (fromFile != null) {
+                if (prefs.contains(KEY_PAGE_BOOKMARKS)) prefs.edit().remove(KEY_PAGE_BOOKMARKS).apply()
+                fromFile.mapNotNull { it.toDomain() }.distinctBy { it.gid to it.pageIndex }.take(MAX_PAGE_BOOKMARKS)
+            } else if (prefs.contains(KEY_PAGE_BOOKMARKS)) {
+                val raw = prefs.getString(KEY_PAGE_BOOKMARKS, "").orEmpty()
+                val legacy = if (raw.isBlank()) {
+                    emptyList()
+                } else {
+                    runCatching {
+                        val arr = gson.fromJson(raw, com.google.gson.JsonArray::class.java)
+                        arr?.mapNotNull { el ->
+                            if (el.isJsonObject) parsePageBookmarkSafe(el.asJsonObject) else null
+                        }.orEmpty()
+                    }.getOrDefault(emptyList())
+                }.distinctBy { it.gid to it.pageIndex }.take(MAX_PAGE_BOOKMARKS)
+                if (pageBookmarksStore.write(StoreEnvelope(1, System.currentTimeMillis(), legacy.map(PageBookmarkDto::fromDomain)))) {
+                    prefs.edit().remove(KEY_PAGE_BOOKMARKS).apply()
+                }
+                legacy
             } else {
-                runCatching {
-                    val type = object : TypeToken<List<PageBookmark>>() {}.type
-                    gson.fromJson<List<PageBookmark>>(raw, type).orEmpty()
-                }.getOrDefault(emptyList())
+                emptyList()
             }
             cachedPageBookmarks = list
             list
@@ -546,14 +842,14 @@ class IgonsoSettingsStore(context: Context) {
                 base.filterNot { it.gid == bookmark.gid && it.pageIndex == bookmark.pageIndex }
             } else {
                 added = true
-                (listOf(bookmark.copy(createdAtMs = System.currentTimeMillis())) + base).take(300)
+                (listOf(bookmark.copy(createdAtMs = System.currentTimeMillis())) + base).take(MAX_PAGE_BOOKMARKS)
             }
             cachedPageBookmarks = next
             next
         }
         ioScheduler.execute {
             val latest = synchronized(historyLock) { cachedPageBookmarks ?: updated }
-            prefs.edit().putString(KEY_PAGE_BOOKMARKS, gson.toJson(latest)).apply()
+            pageBookmarksStore.write(StoreEnvelope(1, System.currentTimeMillis(), latest.map(PageBookmarkDto::fromDomain)))
         }
         return added to updated
     }
@@ -566,74 +862,84 @@ class IgonsoSettingsStore(context: Context) {
         }
         ioScheduler.execute {
             val latest = synchronized(historyLock) { cachedPageBookmarks ?: updated }
-            prefs.edit().putString(KEY_PAGE_BOOKMARKS, gson.toJson(latest)).apply()
+            pageBookmarksStore.write(StoreEnvelope(1, System.currentTimeMillis(), latest.map(PageBookmarkDto::fromDomain)))
         }
         return updated
     }
 
     fun clearPageBookmarks() {
         synchronized(historyLock) { cachedPageBookmarks = emptyList() }
-        ioScheduler.execute { prefs.edit().remove(KEY_PAGE_BOOKMARKS).apply() }
+        ioScheduler.execute {
+            pageBookmarksStore.write(StoreEnvelope(1, System.currentTimeMillis(), emptyList()))
+            prefs.edit().remove(KEY_PAGE_BOOKMARKS).apply()
+        }
     }
 
     // ---- 0ms Cold-Start Browse Snapshot Cache ----
 
     fun saveBrowseSnapshotAsync(site: EhSite, tab: SearchTab, items: List<GallerySummary>) {
         if (items.isEmpty()) return
-        val snapshot = BrowseSnapshotCache(
+        val snapshot = BrowseSnapshotDto(
             siteName = site.name,
             tabName = tab.name,
             savedAtMs = System.currentTimeMillis(),
-            items = items.take(30),
+            items = items.take(30).map(GallerySummaryDto::fromDomain),
         )
         ioScheduler.execute {
-            runCatching {
-                val tmp = File(appContext.cacheDir, "browse_snapshot_v1.tmp")
-                tmp.writeText(gson.toJson(snapshot))
-                if (!tmp.renameTo(browseSnapshotFile)) {
-                    tmp.copyTo(browseSnapshotFile, overwrite = true)
-                    tmp.delete()
-                }
-            }
+            browseSnapshotStore.write(snapshot)
         }
     }
 
     fun loadBrowseSnapshot(site: EhSite, tab: SearchTab): List<GallerySummary> {
-        if (!browseSnapshotFile.exists() || browseSnapshotFile.length() <= 16L) return emptyList()
-        return runCatching {
-            val snap = gson.fromJson(browseSnapshotFile.readText(), BrowseSnapshotCache::class.java)
-                ?: return@runCatching emptyList()
-            val ageMs = System.currentTimeMillis() - snap.savedAtMs
-            if (snap.siteName == site.name && snap.tabName == tab.name && ageMs in 0L..BROWSE_SNAPSHOT_TTL_MS) {
-                snap.items
-            } else {
-                emptyList()
-            }
-        }.getOrDefault(emptyList())
+        val snap = browseSnapshotStore.readOrNull() ?: return emptyList()
+        val ageMs = System.currentTimeMillis() - snap.savedAtMs
+        return if (snap.siteName == site.name && snap.tabName == tab.name && ageMs in 0L..BROWSE_SNAPSHOT_TTL_MS) {
+            snap.items.mapNotNull { it.toDomain() }
+        } else {
+            emptyList()
+        }
     }
 
     fun clearBrowseSnapshot() {
-        ioScheduler.execute { runCatching { browseSnapshotFile.delete() } }
+        ioScheduler.execute {
+            browseSnapshotStore.delete()
+            runCatching { legacyBrowseSnapshotFile.delete() }
+        }
     }
 
     /**
-     * Flushes any debounced reading/search history updates to disk.
+     * Flushes any debounced reading history, progress, bookmarks, reader modes & search history to disk.
      * Pass `sync = true` from `Activity.onStop()` so rapid background kills never lose the last page!
      */
     fun flushPendingWrites(sync: Boolean = false) {
-        val (readSnap, searchSnap) = synchronized(historyLock) {
+        synchronized(historyLock) {
             pendingReadHistoryFlush?.cancel(false)
             pendingReadHistoryFlush = null
-            cachedReadHistory to cachedSearchHistory
         }
-        if (readSnap == null && searchSnap == null) return
         val writeBlock = {
-            val latestRead = synchronized(historyLock) { cachedReadHistory }
-            val latestSearch = synchronized(historyLock) { cachedSearchHistory }
-            val ed = prefs.edit()
-            latestRead?.let { ed.putString(KEY_READ_HISTORY, gson.toJson(it)) }
-            latestSearch?.let { ed.putString(KEY_SEARCH_HISTORY, it.joinToString("\n")) }
-            if (sync) ed.commit() else ed.apply()
+            val now = System.currentTimeMillis()
+            val readSnap = synchronized(historyLock) { cachedReadHistory }
+            val progSnap = synchronized(historyLock) { cachedReadProgress?.let { LinkedHashMap(it) } }
+            val bmSnap = synchronized(historyLock) { cachedPageBookmarks }
+            val modeSnap = synchronized(historyLock) { cachedGalleryReaderModes?.let { LinkedHashMap(it) } }
+            val searchSnap = synchronized(historyLock) { cachedSearchHistory }
+
+            readSnap?.let {
+                readHistoryStore.write(StoreEnvelope(1, now, it.map(ReadHistoryEntryDto::fromDomain)))
+            }
+            progSnap?.let {
+                readProgressStore.write(StoreEnvelope(1, now, trimProgressMap(it)))
+            }
+            bmSnap?.let {
+                pageBookmarksStore.write(StoreEnvelope(1, now, it.map(PageBookmarkDto::fromDomain)))
+            }
+            modeSnap?.let {
+                galleryReaderModesStore.write(StoreEnvelope(1, now, trimReaderModesMap(it)))
+            }
+            searchSnap?.let {
+                val ed = prefs.edit().putString(KEY_SEARCH_HISTORY, it.joinToString("\n"))
+                if (sync) ed.commit() else ed.apply()
+            }
         }
         if (sync) {
             writeBlock()
@@ -646,9 +952,32 @@ class IgonsoSettingsStore(context: Context) {
         synchronized(historyLock) {
             pendingReadHistoryFlush?.cancel(false)
             pendingReadHistoryFlush = ioScheduler.schedule({
-                val snapshot = synchronized(historyLock) { cachedReadHistory ?: emptyList() }
-                prefs.edit().putString(KEY_READ_HISTORY, gson.toJson(snapshot)).apply()
+                val now = System.currentTimeMillis()
+                val readSnap = synchronized(historyLock) { cachedReadHistory }
+                val progSnap = synchronized(historyLock) { cachedReadProgress?.let { LinkedHashMap(it) } }
+                readSnap?.let {
+                    readHistoryStore.write(StoreEnvelope(1, now, it.map(ReadHistoryEntryDto::fromDomain)))
+                }
+                progSnap?.let {
+                    readProgressStore.write(StoreEnvelope(1, now, trimProgressMap(it)))
+                }
             }, 600L, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun trimProgressMap(map: Map<Long, GalleryReadProgressDto>): LinkedHashMap<Long, GalleryReadProgressDto> {
+        if (map.size <= MAX_READ_PROGRESS) return LinkedHashMap(map)
+        val sorted = map.entries.sortedByDescending { it.value.updatedAtMs }.take(MAX_READ_PROGRESS)
+        return LinkedHashMap<Long, GalleryReadProgressDto>(sorted.size).apply {
+            sorted.forEach { put(it.key, it.value) }
+        }
+    }
+
+    private fun trimReaderModesMap(map: Map<Long, GalleryReaderModeDto>): LinkedHashMap<Long, GalleryReaderModeDto> {
+        if (map.size <= MAX_GALLERY_MODES) return LinkedHashMap(map)
+        val sorted = map.entries.sortedByDescending { it.value.updatedAtMs }.take(MAX_GALLERY_MODES)
+        return LinkedHashMap<Long, GalleryReaderModeDto>(sorted.size).apply {
+            sorted.forEach { put(it.key, it.value) }
         }
     }
 
@@ -714,6 +1043,7 @@ class IgonsoSettingsStore(context: Context) {
             readerBrightness = sanitizeReaderBrightness(obj.optFloat("readerBrightness", fallback.readerBrightness)),
             readerBgMode = sanitizeReaderBgMode(obj.optString("readerBgMode") ?: fallback.readerBgMode),
             autoScrollSpeed = obj.optInt("autoScrollSpeed", fallback.autoScrollSpeed).coerceIn(1, 10),
+            showReaderTelemetry = obj.optBoolean("showReaderTelemetry", fallback.showReaderTelemetry),
         )
     }
 
@@ -806,7 +1136,11 @@ class IgonsoSettingsStore(context: Context) {
     }
 
     private companion object {
-        const val SUPPORTED_SCHEMA_VERSION = 1
+        const val SUPPORTED_SCHEMA_VERSION = 2
+        const val MAX_READ_HISTORY = 120
+        const val MAX_READ_PROGRESS = 2_000
+        const val MAX_GALLERY_MODES = 500
+        const val MAX_PAGE_BOOKMARKS = 300
         const val KEY_SITE = "site"
         const val KEY_ROUTING = "routing"
         const val KEY_PROXY_TYPE = "proxy_type"
@@ -844,6 +1178,7 @@ class IgonsoSettingsStore(context: Context) {
         const val KEY_READER_BRIGHTNESS = "reader_brightness"
         const val KEY_READER_BG_MODE = "reader_bg_mode"
         const val KEY_AUTO_SCROLL_SPEED = "auto_scroll_speed"
+        const val KEY_SHOW_READER_TELEMETRY = "show_reader_telemetry"
         const val KEY_TAG_DB_UPDATED_AT = "tag_db_updated_at"
         const val KEY_SEARCH_HISTORY = "search_history"
         const val KEY_READ_HISTORY = "read_history_json"

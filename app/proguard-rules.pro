@@ -11,6 +11,8 @@
 -keep class com.igonso.app.data.IgonsoUiPrefs { *; }
 -keep class com.igonso.app.data.DownloadGalleryTask { *; }
 -keep class com.igonso.app.data.DownloadStatus { *; }
+-keep class com.igonso.app.data.store.** { *; }
+-keep class com.igonso.app.SavedRouteDto** { *; }
 
 # Gson TypeToken & reflection helpers
 -keep class com.google.gson.reflect.TypeToken { *; }
