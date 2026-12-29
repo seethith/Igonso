@@ -119,4 +119,26 @@ class IgonsoStoreAndSecurityTest {
         assertFalse(isAllowedLoginHost("evil-e-hentai.org"))
         assertFalse(isAllowedLoginHost("phishing.example.com"))
     }
+
+    @Test
+    fun `route serializer preserves nested stack, strips transient WebLogin, and guards corrupt json`() {
+        val stack = listOf(
+            IgonsoRoute.MainTabs,
+            IgonsoRoute.Detail(1001L, "tok1", "https://ehgt.org/1.jpg"),
+            IgonsoRoute.Detail(1002L, "tok2", "https://ehgt.org/2.jpg"),
+            IgonsoRoute.Reader,
+            IgonsoRoute.WebLogin,
+        )
+        val encoded = IgonsoRouteSerializer.encode(stack)
+        val decoded = IgonsoRouteSerializer.decode(encoded)
+        assertEquals(4, decoded.size)
+        assertEquals(IgonsoRoute.MainTabs, decoded[0])
+        assertEquals(IgonsoRoute.Detail(1001L, "tok1", "https://ehgt.org/1.jpg"), decoded[1])
+        assertEquals(IgonsoRoute.Detail(1002L, "tok2", "https://ehgt.org/2.jpg"), decoded[2])
+        assertEquals(IgonsoRoute.Reader, decoded[3])
+
+        // Corrupt JSON always safely falls back to root MainTabs
+        assertEquals(listOf(IgonsoRoute.MainTabs), IgonsoRouteSerializer.decode("{broken"))
+        assertEquals(listOf(IgonsoRoute.MainTabs), IgonsoRouteSerializer.decode(null))
+    }
 }
