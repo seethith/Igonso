@@ -3,6 +3,11 @@ package com.igonso.app.ui.screens
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,16 +29,17 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -91,15 +97,16 @@ fun AccountLoginScreen(
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
+    var showPassHash by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
+    // Security: when already logged in, keep login form collapsed by default and NEVER prefill plaintext secrets!
+    var showLoginFormWhenLoggedIn by remember(lab.authCookie.isLoggedIn) { mutableStateOf(false) }
+    val showLoginForm = !lab.authCookie.isLoggedIn || showLoginFormWhenLoggedIn
 
-    // Never prefill raw box with "nw=1" when logged out!
-    var cookieRaw by remember(lab.cookieInput, lab.authCookie.isLoggedIn) {
-        mutableStateOf(if (lab.authCookie.isLoggedIn) lab.cookieInput else "")
-    }
-    var memberId by remember(lab.authCookie.memberId) { mutableStateOf(lab.authCookie.memberId) }
-    var passHash by remember(lab.authCookie.passHash) { mutableStateOf(lab.authCookie.passHash) }
-    var igneous by remember(lab.authCookie.igneous) { mutableStateOf(lab.authCookie.igneous) }
+    var cookieRaw by remember { mutableStateOf("") }
+    var memberId by remember { mutableStateOf("") }
+    var passHash by remember { mutableStateOf("") }
+    var igneous by remember { mutableStateOf("") }
 
     LaunchedEffect(lab.authCookie.isLoggedIn) {
         if (lab.authCookie.isLoggedIn && lab.imageLimits == null && !lab.isFetchingLimits) {
@@ -131,7 +138,7 @@ fun AccountLoginScreen(
                 keyboard?.hide()
                 onBack()
             }) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -168,7 +175,7 @@ fun AccountLoginScreen(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            if (lab.authCookie.isLoggedIn) Icons.Default.CheckCircle else Icons.Default.Person,
+                            if (lab.authCookie.isLoggedIn) Icons.Rounded.CheckCircle else Icons.Rounded.Person,
                             contentDescription = null,
                             tint = if (lab.authCookie.isLoggedIn) OledColors.Success else OledColors.Warning,
                             modifier = Modifier.size(20.dp),
@@ -197,7 +204,7 @@ fun AccountLoginScreen(
                         }
                         if (lab.authCookie.isLoggedIn) {
                             IconButton(onClick = { controller.fetchLiveImageLimits() }) {
-                                Icon(Icons.Default.Refresh, contentDescription = "刷新配额", tint = OledColors.TextSecondary)
+                                Icon(Icons.Rounded.Refresh, contentDescription = "刷新配额", tint = OledColors.TextSecondary)
                             }
                         }
                     }
@@ -239,14 +246,22 @@ fun AccountLoginScreen(
                                 Text("检测里站/刷新状态", fontSize = 12.sp, maxLines = 1)
                             }
                             OutlinedButton(
+                                onClick = { showLoginFormWhenLoggedIn = !showLoginFormWhenLoggedIn },
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (showLoginFormWhenLoggedIn) "收起" else "换号", fontSize = 12.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
                                 onClick = { showLogoutConfirm = true },
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = OledColors.Danger),
                                 border = BorderStroke(1.dp, OledColors.Danger.copy(alpha = 0.5f)),
                                 shape = RoundedCornerShape(8.dp),
                             ) {
-                                Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("退出登录", fontSize = 12.sp, maxLines = 1)
+                                Text("退出", fontSize = 12.sp, maxLines = 1)
                             }
                         }
                     }
@@ -263,16 +278,35 @@ fun AccountLoginScreen(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = lab.loginMessage,
-                        color = if (lab.loginError) OledColors.Danger else OledColors.Success,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(12.dp),
-                    )
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = lab.loginMessage,
+                            color = if (lab.loginError) OledColors.Danger else OledColors.Success,
+                            fontSize = 12.sp,
+                        )
+                        if (!lab.loginError && lab.authCookie.isLoggedIn) {
+                            Button(
+                                onClick = {
+                                    keyboard?.hide()
+                                    onBack()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text("登录完成 · 返回继续浏览", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
                 }
             }
 
-            // 2. 3-way login mode switcher
+            // 2. 3-way login mode switcher + 3. Selected Login Form (collapsed when logged in to protect credentials)
+            AnimatedVisibility(
+                visible = showLoginForm,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -307,7 +341,7 @@ fun AccountLoginScreen(
                                 value = username,
                                 onValueChange = { username = it },
                                 label = { Text("E-Hentai 论坛用户名") },
-                                leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
+                                leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                                 colors = loginFieldColors(),
@@ -317,11 +351,11 @@ fun AccountLoginScreen(
                                 value = password,
                                 onValueChange = { password = it },
                                 label = { Text("密码") },
-                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
                                 trailingIcon = {
                                     IconButton(onClick = { showPassword = !showPassword }) {
                                         Icon(
-                                            if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                                             contentDescription = "切换密码可见",
                                         )
                                     }
@@ -386,7 +420,7 @@ fun AccountLoginScreen(
                                     },
                                     shape = RoundedCornerShape(8.dp),
                                 ) {
-                                    Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("粘贴", fontSize = 11.sp)
                                 }
@@ -422,7 +456,16 @@ fun AccountLoginScreen(
                             OutlinedTextField(
                                 value = passHash,
                                 onValueChange = { passHash = it.trim() },
-                                label = { Text("ipb_pass_hash（必填）") },
+                                label = { Text("ipb_pass_hash（必填，默认掩码保护）") },
+                                trailingIcon = {
+                                    IconButton(onClick = { showPassHash = !showPassHash }) {
+                                        Icon(
+                                            if (showPassHash) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = "切换掩码",
+                                        )
+                                    }
+                                },
+                                visualTransformation = if (showPassHash) VisualTransformation.None else PasswordVisualTransformation(),
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                                 colors = loginFieldColors(),
@@ -483,12 +526,14 @@ fun AccountLoginScreen(
                                 modifier = Modifier.fillMaxWidth().height(46.dp),
                                 shape = RoundedCornerShape(10.dp),
                             ) {
-                                Icon(Icons.Default.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text("打开 E-Hentai 官方登录页", fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
+                }
+            }
                 }
             }
 

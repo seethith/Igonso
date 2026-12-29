@@ -9,6 +9,8 @@ import com.igonso.eh.model.GallerySummary
 import com.igonso.eh.pipeline.EhBackgroundPreempted
 import com.igonso.eh.pipeline.EhReaderPipeline
 import com.igonso.eh.protocol.EhApiClient
+import com.igonso.eh.protocol.EhIpBannedException
+import com.igonso.eh.protocol.EhQuotaExceededException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -27,7 +29,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -101,6 +105,7 @@ class IgonsoDownloadManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val indexFile = File(rootDir, "index.json")
     private val activeJobs = ConcurrentHashMap<Long, Job>()
+    private val galleryConcurrencySemaphore = Semaphore(MAX_CONCURRENT_GALLERIES)
     private val taskOpLocks = Array(32) { Mutex() }
     private val persistLock = Any()
     private var pendingPersistJob: Job? = null
@@ -120,6 +125,10 @@ class IgonsoDownloadManager(
                 initDeferred.complete(Unit)
             }
         }
+    }
+
+    suspend fun awaitInitialized() {
+        initDeferred.await()
     }
 
     private fun taskLockFor(gid: Long): Mutex =
@@ -209,7 +218,7 @@ class IgonsoDownloadManager(
         scope.launch {
             initDeferred.await()
             taskLockFor(gid).withLock {
-                activeJobs.remove(gid)?.cancel()
+                activeJobs.remove(gid)?.cancelAndJoin()
                 updateTask(gid, flushImmediately = true) { cur ->
                     if (cur.status == DownloadStatus.COMPLETED) cur
                     else cur.copy(status = DownloadStatus.PAUSED, updatedAtMs = System.currentTimeMillis())
@@ -231,22 +240,31 @@ class IgonsoDownloadManager(
         }
     }
 
-    /** Pauses all currently queued or active downloads cleanly. */
-    fun pauseAll() {
+    /** Pauses all currently queued or active downloads cleanly, optionally recording why (e.g. 509 / timeout). */
+    fun pauseAllWithReason(reason: String) {
         scope.launch {
             initDeferred.await()
             val active = _tasks.value.filter { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }
             active.forEach { t ->
                 taskLockFor(t.gid).withLock {
-                    activeJobs.remove(t.gid)?.cancel()
+                    activeJobs.remove(t.gid)?.cancelAndJoin()
                     updateTask(t.gid, flushImmediately = false) { cur ->
                         if (cur.status == DownloadStatus.COMPLETED) cur
-                        else cur.copy(status = DownloadStatus.PAUSED, updatedAtMs = System.currentTimeMillis())
+                        else cur.copy(
+                            status = DownloadStatus.PAUSED,
+                            lastError = reason.ifBlank { cur.lastError },
+                            updatedAtMs = System.currentTimeMillis(),
+                        )
                     }
                 }
             }
             if (active.isNotEmpty()) persistIndexNow()
         }
+    }
+
+    /** Pauses all currently queued or active downloads cleanly. */
+    fun pauseAll() {
+        pauseAllWithReason("")
     }
 
     /** Resumes all paused or partially-failed downloads cleanly. */
@@ -260,10 +278,13 @@ class IgonsoDownloadManager(
                     if (cur.status == DownloadStatus.DOWNLOADING || cur.status == DownloadStatus.COMPLETED) return@withLock
                     val next = cur.copy(status = DownloadStatus.QUEUED, failedPages = 0, lastError = "")
                     upsertTask(next, flushImmediately = false)
-                    startDownloadJobLocked(next)
+                    startDownloadJobLocked(next, notifyService = false)
                 }
             }
-            if (resumable.isNotEmpty()) persistIndexNow()
+            if (resumable.isNotEmpty()) {
+                persistIndexNow()
+                onActiveDownloadsStarted?.invoke()
+            }
         }
     }
 
@@ -350,6 +371,7 @@ class IgonsoDownloadManager(
         val staging = File(dir, "_import_staging").apply { mkdirs() }
         val extracted = mutableListOf<Pair<String, File>>()
         try {
+            var totalExtractedBytes = 0L
             ZipInputStream(inputStream).use { zis ->
                 var seq = 0
                 val buf = ByteArray(16 * 1024)
@@ -368,7 +390,9 @@ class IgonsoDownloadManager(
                                 if (n < 0) break
                                 if (n == 0) continue
                                 entryBytes += n
-                                if (entryBytes > MAX_IMPORT_ENTRY_BYTES) {
+                                if (entryBytes > MAX_IMPORT_ENTRY_BYTES ||
+                                    totalExtractedBytes + entryBytes > MAX_IMPORT_TOTAL_BYTES
+                                ) {
                                     overflowed = true
                                     break
                                 }
@@ -376,9 +400,13 @@ class IgonsoDownloadManager(
                             }
                         }
                         if (!overflowed && entryBytes > 64L && isValidImageFile(outFile)) {
+                            totalExtractedBytes += entryBytes
                             extracted += name to outFile
                         } else {
                             outFile.delete()
+                            if (totalExtractedBytes + entryBytes > MAX_IMPORT_TOTAL_BYTES) {
+                                throw IOException("压缩包解压总大小超过 1.5GB 安全上限")
+                            }
                         }
                     }
                     zis.closeEntry()
@@ -453,150 +481,182 @@ class IgonsoDownloadManager(
         }
     }
 
-    private fun startDownloadJobLocked(task: DownloadGalleryTask) {
+    private fun startDownloadJobLocked(task: DownloadGalleryTask, notifyService: Boolean = true) {
         activeJobs.remove(task.gid)?.cancel()
-        onActiveDownloadsStarted?.invoke()
+        if (notifyService) onActiveDownloadsStarted?.invoke()
         lateinit var currentJob: Job
         currentJob = scope.launch(start = CoroutineStart.LAZY) {
-            val dir = galleryDir(task.gid).apply { mkdirs() }
-            if (!isActive || activeJobs[task.gid] !== currentJob) return@launch
-            updateTask(task.gid, flushImmediately = false) { cur ->
-                if (cur.status == DownloadStatus.PAUSED || cur.status == DownloadStatus.COMPLETED) cur
-                else cur.copy(status = DownloadStatus.DOWNLOADING, lastError = "")
-            }
+            galleryConcurrencySemaphore.withPermit {
+                val dir = galleryDir(task.gid).apply { mkdirs() }
+                if (!isActive || activeJobs[task.gid] !== currentJob) return@withPermit
+                updateTask(task.gid, flushImmediately = false) { cur ->
+                    if (cur.status == DownloadStatus.PAUSED || cur.status == DownloadStatus.COMPLETED) cur
+                    else cur.copy(status = DownloadStatus.DOWNLOADING, lastError = "")
+                }
 
-            // Save cover locally atomically for offline bookshelf
-            val coverFile = File(dir, "cover.img")
-            if (task.coverUrl.isNotBlank() && !coverFile.exists()) {
-                runCatching {
-                    val coverBytes = apiClient.fetchCoverBytes(task.coverUrl)
-                    if (coverBytes.size > 64) {
-                        val tmpCover = File(dir, "cover.tmp")
-                        tmpCover.writeBytes(coverBytes)
-                        if (!tmpCover.renameTo(coverFile)) {
-                            tmpCover.copyTo(coverFile, overwrite = true)
-                            tmpCover.delete()
+                // Save cover locally atomically for offline bookshelf
+                val coverFile = File(dir, "cover.img")
+                if (task.coverUrl.isNotBlank() && !coverFile.exists()) {
+                    runCatching {
+                        val coverBytes = apiClient.fetchCoverBytes(task.coverUrl)
+                        if (coverBytes.size > 64) {
+                            val tmpCover = File(dir, "cover.tmp")
+                            tmpCover.writeBytes(coverBytes)
+                            if (!tmpCover.renameTo(coverFile)) {
+                                tmpCover.copyTo(coverFile, overwrite = true)
+                                tmpCover.delete()
+                            }
+                            cachedDiskBytes.addAndGet(coverFile.length())
                         }
-                        cachedDiskBytes.addAndGet(coverFile.length())
-                    }
-                }
-            }
-
-            var effectiveTotal = task.totalPages.coerceAtLeast(1)
-            try {
-                runCatching {
-                    val existingDetail = loadOfflineDetail(task.gid)
-                    val freshDetail = apiClient.fetchGalleryDetail(task.gid, task.token, previewPage = 0)
-                    val mergedTokens = LinkedHashMap<Int, com.igonso.eh.model.PageTokenEntry>().apply {
-                        existingDetail?.pageTokens?.forEach { put(it.pageIndex, it) }
-                        freshDetail.pageTokens.forEach { put(it.pageIndex, it) }
-                    }.values.sortedBy { it.pageIndex }
-                    val mergedDetail = freshDetail.copy(pageTokens = mergedTokens)
-                    pipeline.seedGalleryDetail(mergedDetail)
-                    persistOfflineDetailNow(mergedDetail)
-                    val freshTotal = mergedDetail.pages.coerceAtLeast(mergedTokens.size)
-                    if (freshTotal > effectiveTotal) {
-                        effectiveTotal = freshTotal
-                        updateTask(task.gid, flushImmediately = false) { it.copy(totalPages = effectiveTotal) }
                     }
                 }
 
-                val completedCounter = AtomicInteger(countDownloadedPages(dir, effectiveTotal))
-                val failedCounter = AtomicInteger(0)
-                val lastErr = AtomicReference("")
-
-                // Bounded 2-worker channel avoids creating 500 coroutines for huge galleries
-                val queue = Channel<Int>(Channel.UNLIMITED)
-                for (p in 1..effectiveTotal) {
-                    val dest = File(dir, "p_$p.img")
-                    if (!dest.exists() || dest.length() <= 64L) {
-                        queue.trySend(p)
+                var effectiveTotal = task.totalPages.coerceAtLeast(1)
+                var abortedReason: String? = null
+                try {
+                    runCatching {
+                        val existingDetail = loadOfflineDetail(task.gid)
+                        val freshDetail = apiClient.fetchGalleryDetail(task.gid, task.token, previewPage = 0)
+                        val mergedTokens = LinkedHashMap<Int, com.igonso.eh.model.PageTokenEntry>().apply {
+                            existingDetail?.pageTokens?.forEach { put(it.pageIndex, it) }
+                            freshDetail.pageTokens.forEach { put(it.pageIndex, it) }
+                        }.values.sortedBy { it.pageIndex }
+                        val mergedDetail = freshDetail.copy(pageTokens = mergedTokens)
+                        pipeline.seedGalleryDetail(mergedDetail)
+                        persistOfflineDetailNow(mergedDetail)
+                        val freshTotal = mergedDetail.pages.coerceAtLeast(mergedTokens.size)
+                        if (freshTotal > effectiveTotal) {
+                            effectiveTotal = freshTotal
+                            updateTask(task.gid, flushImmediately = false) { it.copy(totalPages = effectiveTotal) }
+                        }
                     }
-                }
-                queue.close()
 
-                val workers = List(WORKER_COUNT) {
-                    launch {
-                        for (pageIdx in queue) {
-                            val dest = File(dir, "p_$pageIdx.img")
-                            if (dest.exists() && dest.length() > 64L) continue
-                            var preemptRetries = 0
-                            var corruptRetries = 0
-                            while (true) {
-                                try {
-                                    pipeline.downloadPageLowPriority(
-                                        gid = task.gid,
-                                        galleryToken = task.token,
-                                        pageIndex = pageIdx,
-                                        destFile = dest,
-                                    )
-                                    if (!isValidImageFile(dest)) {
-                                        dest.delete()
-                                        onCorruptCachedPage?.invoke(task.gid, pageIdx)
-                                        if (corruptRetries++ < 1) continue
-                                        throw IOException("图片文件解码校验失败")
-                                    }
-                                    cachedDiskBytes.addAndGet(dest.length())
-                                    val doneNow = completedCounter.incrementAndGet().coerceAtMost(effectiveTotal)
-                                    if (isActive && activeJobs[task.gid] === currentJob) {
-                                        updateTask(task.gid, flushImmediately = false) { cur ->
-                                            cur.copy(downloadedPages = doneNow, updatedAtMs = System.currentTimeMillis())
+                    val completedCounter = AtomicInteger(countDownloadedPages(dir, effectiveTotal))
+                    val failedCounter = AtomicInteger(0)
+                    val lastErr = AtomicReference("")
+                    val circuitReason = AtomicReference<String?>(null)
+
+                    // Bounded 2-worker channel avoids creating 500 coroutines for huge galleries
+                    val queue = Channel<Int>(Channel.UNLIMITED)
+                    for (p in 1..effectiveTotal) {
+                        val dest = File(dir, "p_$p.img")
+                        if (!dest.exists() || dest.length() <= 64L) {
+                            queue.trySend(p)
+                        }
+                    }
+                    queue.close()
+
+                    val workers = List(WORKER_COUNT) {
+                        launch {
+                            for (pageIdx in queue) {
+                                if (circuitReason.get() != null) break
+                                val dest = File(dir, "p_$pageIdx.img")
+                                if (dest.exists() && dest.length() > 64L) continue
+                                var preemptRetries = 0
+                                var corruptRetries = 0
+                                while (true) {
+                                    if (circuitReason.get() != null) break
+                                    try {
+                                        pipeline.downloadPageLowPriority(
+                                            gid = task.gid,
+                                            galleryToken = task.token,
+                                            pageIndex = pageIdx,
+                                            destFile = dest,
+                                        )
+                                        if (!isValidImageFile(dest)) {
+                                            dest.delete()
+                                            onCorruptCachedPage?.invoke(task.gid, pageIdx)
+                                            if (corruptRetries++ < 1) continue
+                                            throw IOException("图片文件解码校验失败")
                                         }
-                                    }
-                                    break
-                                } catch (ce: CancellationException) {
-                                    throw ce
-                                } catch (_: EhBackgroundPreempted) {
-                                    // Foreground reading needed the slot: yield politely and retry instead of failing!
-                                    if (preemptRetries++ < 6) {
-                                        delay(1_500L)
-                                        continue
-                                    }
-                                    val failNow = failedCounter.incrementAndGet()
-                                    val errMsg = "P$pageIdx: 前台繁忙让位超时，稍后可续传"
-                                    lastErr.set(errMsg)
-                                    if (isActive && activeJobs[task.gid] === currentJob) {
-                                        updateTask(task.gid, flushImmediately = false) { cur ->
-                                            cur.copy(failedPages = failNow, lastError = errMsg)
+                                        cachedDiskBytes.addAndGet(dest.length())
+                                        val doneNow = completedCounter.incrementAndGet().coerceAtMost(effectiveTotal)
+                                        if (isActive && activeJobs[task.gid] === currentJob) {
+                                            updateTask(task.gid, flushImmediately = false) { cur ->
+                                                cur.copy(downloadedPages = doneNow, updatedAtMs = System.currentTimeMillis())
+                                            }
                                         }
-                                    }
-                                    break
-                                } catch (e: Exception) {
-                                    val failNow = failedCounter.incrementAndGet()
-                                    val errMsg = "P$pageIdx: ${e.message ?: e::class.java.simpleName}"
-                                    lastErr.set(errMsg)
-                                    if (isActive && activeJobs[task.gid] === currentJob) {
-                                        updateTask(task.gid, flushImmediately = false) { cur ->
-                                            cur.copy(failedPages = failNow, lastError = errMsg)
+                                        break
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (_: EhBackgroundPreempted) {
+                                        // Foreground reading needed the slot: yield politely and retry instead of failing!
+                                        if (preemptRetries++ < 6) {
+                                            delay(1_500L)
+                                            continue
                                         }
+                                        val failNow = failedCounter.incrementAndGet()
+                                        val errMsg = "P$pageIdx: 前台繁忙让位超时，稍后可续传"
+                                        lastErr.set(errMsg)
+                                        if (isActive && activeJobs[task.gid] === currentJob) {
+                                            updateTask(task.gid, flushImmediately = false) { cur ->
+                                                cur.copy(failedPages = failNow, lastError = errMsg)
+                                            }
+                                        }
+                                        break
+                                    } catch (quota: EhQuotaExceededException) {
+                                        // P0 safety: immediately trip download pause on 509 instead of hammering remaining pages!
+                                        val msg = "已触达 509 配额上限，已自动暂停全部下载（可稍后或切代理后一键续传）"
+                                        circuitReason.compareAndSet(null, msg)
+                                        lastErr.set(msg)
+                                        queue.cancel()
+                                        break
+                                    } catch (ban: EhIpBannedException) {
+                                        val msg = "检测到 IP 临时封禁，已自动暂停全部下载：${ban.message?.take(60).orEmpty()}"
+                                        circuitReason.compareAndSet(null, msg)
+                                        lastErr.set(msg)
+                                        queue.cancel()
+                                        break
+                                    } catch (e: Exception) {
+                                        val failNow = failedCounter.incrementAndGet()
+                                        val errMsg = "P$pageIdx: ${e.message ?: e::class.java.simpleName}"
+                                        lastErr.set(errMsg)
+                                        if (isActive && activeJobs[task.gid] === currentJob) {
+                                            updateTask(task.gid, flushImmediately = false) { cur ->
+                                                cur.copy(failedPages = failNow, lastError = errMsg)
+                                            }
+                                        }
+                                        break
                                     }
-                                    break
                                 }
                             }
                         }
                     }
-                }
-                workers.forEach { it.join() }
+                    workers.forEach { it.join() }
 
-                if (isActive && activeJobs[task.gid] === currentJob) {
-                    val finalCount = countDownloadedPages(dir, effectiveTotal)
-                    val finalStatus = if (finalCount >= effectiveTotal) DownloadStatus.COMPLETED else DownloadStatus.FAILED
-                    updateTask(task.gid, flushImmediately = true) { cur ->
-                        cur.copy(
-                            totalPages = effectiveTotal,
-                            downloadedPages = finalCount,
-                            failedPages = (effectiveTotal - finalCount).coerceAtLeast(0),
-                            status = finalStatus,
-                            lastError = if (finalStatus == DownloadStatus.COMPLETED) "" else lastErr.get(),
-                            updatedAtMs = System.currentTimeMillis(),
-                        )
+                    abortedReason = circuitReason.get()
+                    if (abortedReason != null) {
+                        val finalCount = countDownloadedPages(dir, effectiveTotal)
+                        updateTask(task.gid, flushImmediately = true) { cur ->
+                            cur.copy(
+                                totalPages = effectiveTotal,
+                                downloadedPages = finalCount,
+                                status = DownloadStatus.PAUSED,
+                                lastError = abortedReason.orEmpty(),
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
+                        }
+                        pauseAllWithReason(abortedReason.orEmpty())
+                    } else if (isActive && activeJobs[task.gid] === currentJob) {
+                        val finalCount = countDownloadedPages(dir, effectiveTotal)
+                        val finalStatus = if (finalCount >= effectiveTotal) DownloadStatus.COMPLETED else DownloadStatus.FAILED
+                        updateTask(task.gid, flushImmediately = true) { cur ->
+                            cur.copy(
+                                totalPages = effectiveTotal,
+                                downloadedPages = finalCount,
+                                failedPages = (effectiveTotal - finalCount).coerceAtLeast(0),
+                                status = finalStatus,
+                                lastError = if (finalStatus == DownloadStatus.COMPLETED) "" else lastErr.get(),
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
+                        }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } finally {
+                    // Only remove our own job instance so pause->resume cannot race and clear the new job!
+                    activeJobs.remove(task.gid, currentJob)
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } finally {
-                // Only remove our own job instance so pause->resume cannot race and clear the new job!
-                activeJobs.remove(task.gid, currentJob)
             }
         }
         activeJobs[task.gid] = currentJob
@@ -701,14 +761,31 @@ class IgonsoDownloadManager(
         runCatching {
             val type = object : TypeToken<List<DownloadGalleryTask>>() {}.type
             val raw: List<DownloadGalleryTask> = gson.fromJson(indexFile.readText(), type) ?: emptyList()
-            _tasks.value = raw.map { t ->
-                val actual = countDownloadedPages(galleryDir(t.gid), t.totalPages)
+            _tasks.value = raw.mapNotNull { t ->
+                if (t == null || t.gid == 0L) return@mapNotNull null
+                val safeTotal = t.totalPages.coerceAtLeast(0)
+                val actual = countDownloadedPages(galleryDir(t.gid), safeTotal)
+                val rawStatus = t.status ?: DownloadStatus.PAUSED
                 val status = when {
-                    t.totalPages > 0 && actual >= t.totalPages -> DownloadStatus.COMPLETED
-                    t.status == DownloadStatus.DOWNLOADING || t.status == DownloadStatus.QUEUED -> DownloadStatus.PAUSED
-                    else -> t.status
+                    safeTotal > 0 && actual >= safeTotal -> DownloadStatus.COMPLETED
+                    rawStatus == DownloadStatus.DOWNLOADING || rawStatus == DownloadStatus.QUEUED -> DownloadStatus.PAUSED
+                    else -> rawStatus
                 }
-                t.copy(downloadedPages = actual, status = status)
+                DownloadGalleryTask(
+                    gid = t.gid,
+                    token = t.token.orEmpty(),
+                    title = t.title.orEmpty(),
+                    coverUrl = t.coverUrl.orEmpty(),
+                    categoryName = t.categoryName.orEmpty().ifBlank { EhCategory.MISC.name },
+                    rating = t.rating,
+                    language = t.language.orEmpty(),
+                    totalPages = safeTotal,
+                    downloadedPages = actual,
+                    failedPages = t.failedPages.coerceAtLeast(0),
+                    status = status,
+                    lastError = t.lastError.orEmpty(),
+                    updatedAtMs = t.updatedAtMs,
+                )
             }
         }
     }
@@ -735,11 +812,13 @@ class IgonsoDownloadManager(
 
     companion object {
         private const val WORKER_COUNT = 2
+        private const val MAX_CONCURRENT_GALLERIES = 2
         private const val PERSIST_DEBOUNCE_MS = 1_200L
         const val LOCAL_CBZ_GID_BASE = 9_000_000_000_000L
         const val LOCAL_CBZ_TOKEN = "local_cbz"
         private const val MAX_IMPORT_PAGES = 2_000
         private const val MAX_IMPORT_ENTRY_BYTES = 50L * 1024L * 1024L
+        private const val MAX_IMPORT_TOTAL_BYTES = 1_500L * 1024L * 1024L
 
         fun isLocalCbzGid(gid: Long): Boolean = gid >= LOCAL_CBZ_GID_BASE
 

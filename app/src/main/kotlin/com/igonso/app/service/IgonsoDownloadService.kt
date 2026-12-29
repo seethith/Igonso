@@ -21,8 +21,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android Foreground Service (`dataSync`) that keeps full-gallery offline downloads alive
@@ -41,7 +43,20 @@ class IgonsoDownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceRunning.set(true)
         ensureChannels()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ (API 35+, targetSdk=37) enforces a 6-hour/24h dataSync FGS limit.
+        // Gracefully pause active downloads and stop within seconds to avoid ForegroundServiceDidNotStopInTimeException!
+        runCatching {
+            val engine = (application as IgonsoApplication).engine
+            engine.downloadManager.pauseAllWithReason("后台保活已达系统 6 小时上限，已自动暂停，回到 App 可一键续传")
+        }
+        postTimeoutNotice()
+        stopForegroundCompat()
+        stopSelf()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -88,11 +103,13 @@ class IgonsoDownloadService : Service() {
                 } else {
                     hadActiveTasks = true
                     val now = System.currentTimeMillis()
-                    if (now - lastUpdateMs >= 450L) {
-                        lastUpdateMs = now
-                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                        nm.notify(NOTIF_ID_PROGRESS, buildProgressNotification(active))
+                    val elapsed = now - lastUpdateMs
+                    if (elapsed < 450L) {
+                        delay(450L - elapsed)
                     }
+                    lastUpdateMs = System.currentTimeMillis()
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIF_ID_PROGRESS, buildProgressNotification(active))
                 }
             }
         }
@@ -187,6 +204,31 @@ class IgonsoDownloadService : Service() {
         }
     }
 
+    private fun postTimeoutNotice() {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPi = PendingIntent.getActivity(
+            this,
+            103,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentTitle("离线下载已自动暂停")
+            .setContentText("已达系统后台保活上限，点击打开 Igonso 一键继续")
+            .setAutoCancel(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openPi)
+            .build()
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID_DONE, notif)
+        }
+    }
+
     private fun ensureChannels() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
@@ -201,6 +243,7 @@ class IgonsoDownloadService : Service() {
     }
 
     override fun onDestroy() {
+        serviceRunning.set(false)
         observerJob?.cancel()
         scope.cancel()
         super.onDestroy()
@@ -211,8 +254,10 @@ class IgonsoDownloadService : Service() {
         private const val NOTIF_ID_PROGRESS = 4401
         private const val NOTIF_ID_DONE = 4402
         private const val ACTION_PAUSE_ALL = "com.igonso.app.action.PAUSE_ALL_DOWNLOADS"
+        private val serviceRunning = AtomicBoolean(false)
 
         fun startIfNeeded(context: Context) {
+            if (serviceRunning.get()) return
             runCatching {
                 val intent = Intent(context.applicationContext, IgonsoDownloadService::class.java)
                 ContextCompat.startForegroundService(context.applicationContext, intent)

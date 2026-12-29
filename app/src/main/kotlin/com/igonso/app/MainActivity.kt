@@ -123,6 +123,7 @@ class IgonsoAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     val isAppLocked = MutableStateFlow(false)
     val lockErrorMessage = MutableStateFlow("")
+    var pendingExternalIntent: Intent? = null
     var needsInitialLockCheck: Boolean = true
     var backgroundedAtElapsedMs: Long = 0L
     var suppressLockUntilElapsedMs: Long = 0L
@@ -158,7 +159,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         requestedNotifPermissionThisSession = true
-        appVm.suppressLockUntilElapsedMs = SystemClock.elapsedRealtime() + 60_000L
+        appVm.suppressLockUntilElapsedMs = SystemClock.elapsedRealtime() + 20_000L
         notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
@@ -166,8 +167,25 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (::appVm.isInitialized) {
-            handleExternalIntent(intent)
+            dispatchOrDeferExternalIntent(intent)
         }
+    }
+
+    private fun dispatchOrDeferExternalIntent(intent: Intent?) {
+        if (intent == null) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        if (appVm.isAppLocked.value) {
+            appVm.pendingExternalIntent = Intent(intent)
+            return
+        }
+        handleExternalIntent(intent)
+    }
+
+    private fun consumePendingExternalIntentIfUnlocked() {
+        if (appVm.isAppLocked.value) return
+        val pending = appVm.pendingExternalIntent ?: return
+        appVm.pendingExternalIntent = null
+        handleExternalIntent(pending)
     }
 
     private fun handleExternalIntent(intent: Intent?) {
@@ -175,6 +193,13 @@ class MainActivity : ComponentActivity() {
         when (intent.action) {
             Intent.ACTION_VIEW -> {
                 val uri = intent.data ?: return
+                // If user opens an exhentai.org link and already has ExHentai access, switch site seamlessly
+                if (uri.host.equals("exhentai.org", ignoreCase = true) &&
+                    appVm.controller.lab.value.authCookie.hasExAccess &&
+                    appVm.controller.lab.value.config.site != com.igonso.eh.model.EhSite.EX_HENTAI
+                ) {
+                    appVm.controller.updateSite(com.igonso.eh.model.EhSite.EX_HENTAI)
+                }
                 val path = uri.path.orEmpty()
                 val galleryMatch = DEEP_LINK_GALLERY_REGEX.find(path)
                 if (galleryMatch != null) {
@@ -258,7 +283,9 @@ class MainActivity : ComponentActivity() {
             if (appLockEnabled && canUseDeviceAuthentication()) {
                 appVm.isAppLocked.value = true
             }
-            handleExternalIntent(intent)
+            if (savedInstanceState == null) {
+                dispatchOrDeferExternalIntent(intent)
+            }
         }
 
         setContent {
@@ -273,13 +300,18 @@ class MainActivity : ComponentActivity() {
                     appVm.isAppLocked.value = false
                 }
             }
+            LaunchedEffect(locked) {
+                if (!locked) {
+                    consumePendingExternalIntentIfUnlocked()
+                }
+            }
             SideEffect {
                 volumePagingEnabled = uiPrefs.volumeKeyPaging
             }
 
             CompositionLocalProvider(
                 LocalSuppressAutoLock provides {
-                    appVm.suppressLockUntilElapsedMs = SystemClock.elapsedRealtime() + 60_000L
+                    appVm.suppressLockUntilElapsedMs = SystemClock.elapsedRealtime() + 20_000L
                 },
                 LocalCanUseDeviceAuth provides { canUseDeviceAuthentication() },
                 LocalRequestNotificationPermission provides { requestNotificationPermissionIfNeeded() },
@@ -358,7 +390,7 @@ class MainActivity : ComponentActivity() {
         activeCancellation = signal
         appVm.lockErrorMessage.value = ""
 
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK or
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
         try {
             val prompt = BiometricPrompt.Builder(this)
@@ -373,6 +405,7 @@ class MainActivity : ComponentActivity() {
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
                         appVm.isAppLocked.value = false
                         appVm.lockErrorMessage.value = ""
+                        consumePendingExternalIntentIfUnlocked()
                     }
 
                     override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
@@ -383,6 +416,7 @@ class MainActivity : ComponentActivity() {
                             // Never trap user if device security was removed externally
                             appVm.isAppLocked.value = false
                             appVm.lockErrorMessage.value = ""
+                            consumePendingExternalIntentIfUnlocked()
                         } else if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
                             errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED ||
                             errorCode == 13 // BIOMETRIC_ERROR_NEGATIVE_BUTTON
@@ -398,10 +432,37 @@ class MainActivity : ComponentActivity() {
                     }
                 },
             )
-        } catch (_: Throwable) {
-            // Never permanently trap user if vendor ROM throws unexpected BiometricPrompt error
-            appVm.isAppLocked.value = false
-            appVm.lockErrorMessage.value = ""
+        } catch (t: Throwable) {
+            // Fail-closed: NEVER silently bypass the lock screen on unexpected ROM errors;
+            // fall back once to DEVICE_CREDENTIAL-only prompt, or display retry error.
+            runCatching {
+                val fallbackPrompt = BiometricPrompt.Builder(this)
+                    .setTitle("解锁 Igonso")
+                    .setSubtitle("请使用设备锁屏密码解锁")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                    .build()
+                fallbackPrompt.authenticate(
+                    signal,
+                    mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                            appVm.isAppLocked.value = false
+                            appVm.lockErrorMessage.value = ""
+                            consumePendingExternalIntentIfUnlocked()
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            if (errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
+                                errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                            ) {
+                                appVm.lockErrorMessage.value = errString?.toString().orEmpty()
+                            }
+                        }
+                    },
+                )
+            }.onFailure {
+                appVm.lockErrorMessage.value = "生物识别调用失败，请重试（${t.message ?: "ROM 错误"}）"
+            }
         }
     }
 

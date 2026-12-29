@@ -29,6 +29,8 @@ import com.igonso.eh.network.EhDualChannelTransport
 import com.igonso.eh.network.HathNodeHealthRegistry
 import com.igonso.eh.pipeline.EhReaderPipeline
 import com.igonso.eh.protocol.EhApiClient
+import com.igonso.eh.protocol.EhIpBannedException
+import com.igonso.eh.protocol.EhQuotaExceededException
 import com.igonso.eh.tags.EhTagTranslator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -139,7 +141,11 @@ class IgonsoEngine(context: Context) {
     @Volatile
     var onPrefetchedPageReady: ((gid: Long, pageIndex: Int, media: DecodedReaderMedia) -> Unit)? = null
 
-    val readerPipeline = EhReaderPipeline(
+    /** Optional hook invoked when global 509 quota or IP Ban trips so UI can notify the user cleanly. */
+    @Volatile
+    var onQuotaOrBanTriggered: ((String) -> Unit)? = null
+
+    val readerPipeline: EhReaderPipeline = EhReaderPipeline(
         apiClient = apiClient,
         cacheDir = readerCacheDir,
         totalNetworkConcurrency = 6,
@@ -156,9 +162,20 @@ class IgonsoEngine(context: Context) {
                 onPrefetchedPageReady?.invoke(gid, pageIndex, media)
             }
         },
+        onQuotaOrBanDetected = { err ->
+            val msg = when (err) {
+                is EhQuotaExceededException -> "已触达 509 配额上限，已自动暂停后台预取与离线下载"
+                is EhIpBannedException -> "检测到 IP 临时封禁，已自动暂停后台预取与离线下载"
+                else -> err.message.orEmpty()
+            }
+            if (msg.isNotBlank()) {
+                runCatching { downloadManager.pauseAllWithReason(msg) }
+                runCatching { onQuotaOrBanTriggered?.invoke(msg) }
+            }
+        },
     )
 
-    val downloadManager = IgonsoDownloadManager(
+    val downloadManager: IgonsoDownloadManager = IgonsoDownloadManager(
         rootDir = downloadsDir,
         apiClient = apiClient,
         pipeline = readerPipeline,
@@ -221,22 +238,20 @@ class IgonsoEngine(context: Context) {
     private fun registerNetworkSwitchAutoHeal() {
         runCatching {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            cm.registerNetworkCallback(
-                request,
+            // Use registerDefaultNetworkCallback (NOT NetworkRequest) so secondary cellular/VPN networks
+            // coming online NEVER flap lastNetworkHandle and kill healthy active connections!
+            cm.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         val handle = network.networkHandle
                         val prev = lastNetworkHandle.getAndSet(handle)
                         if (prev != -1L && prev != handle) {
-                            // Active network switched (e.g. Wi-Fi <-> 5G): drop dead sockets immediately!
                             persistExecutor.execute {
                                 runCatching {
                                     transport.evictAllConnections()
                                     apiClient.multiIpRacer.evictAll()
                                     readerPipeline.resetOriginGpCircuit()
+                                    readerPipeline.resetQuotaAndBanCircuits()
                                 }
                             }
                             scheduleSilentIpWarmup(delayMs = 1_200L)
@@ -311,11 +326,12 @@ class IgonsoEngine(context: Context) {
             if (value.isRecycled) 1 else value.allocationByteCount.coerceAtLeast(1)
     }
 
-    // Bounded pool of up to 2 open BitmapRegionDecoders so tall webtoons parse headers ONCE
-    private val regionDecoderLock = Any()
-    private val regionDecoderPool = object : LinkedHashMap<String, BitmapRegionDecoder>(4, 0.75f, true) {
+    // Bounded pool of up to 4 open BitmapRegionDecoders with per-file locks so fast webtoon scrolling never serializes!
+    private val regionDecoderPoolLock = Any()
+    private val regionFileLocks = Array(16) { Any() }
+    private val regionDecoderPool = object : LinkedHashMap<String, BitmapRegionDecoder>(6, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BitmapRegionDecoder>?): Boolean {
-            if (size > 2) {
+            if (size > 4) {
                 runCatching { eldest?.value?.recycle() }
                 return true
             }
@@ -324,9 +340,22 @@ class IgonsoEngine(context: Context) {
     }
 
     private fun clearRegionDecoders() {
-        synchronized(regionDecoderLock) {
+        synchronized(regionDecoderPoolLock) {
             regionDecoderPool.values.forEach { runCatching { it.recycle() } }
             regionDecoderPool.clear()
+        }
+    }
+
+    private fun clearRegionDecodersForPrefix(pathMarker: String) {
+        synchronized(regionDecoderPoolLock) {
+            val it = regionDecoderPool.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.key.contains(pathMarker)) {
+                    runCatching { entry.value.recycle() }
+                    it.remove()
+                }
+            }
         }
     }
 
@@ -385,18 +414,21 @@ class IgonsoEngine(context: Context) {
             if (!cached.isRecycled) return@withContext cached
         }
         val decoderKey = "${file.absolutePath}|$mod"
-        val decoded = synchronized(regionDecoderLock) {
+        val fileLock = regionFileLocks[(decoderKey.hashCode() and 0x7FFFFFFF) % regionFileLocks.size]
+        val decoded = synchronized(fileLock) {
             regionTileCache.get(key)?.takeIf { !it.isRecycled }?.let { return@synchronized it }
-            val decoder = regionDecoderPool[decoderKey]?.takeIf { !it.isRecycled }
-                ?: runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        BitmapRegionDecoder.newInstance(file.absolutePath)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        BitmapRegionDecoder.newInstance(file.absolutePath, false)
-                    }
-                }.getOrNull()?.also { regionDecoderPool[decoderKey] = it }
-                ?: return@synchronized null
+            val decoder = synchronized(regionDecoderPoolLock) {
+                regionDecoderPool[decoderKey]?.takeIf { !it.isRecycled }
+            } ?: runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    BitmapRegionDecoder.newInstance(file.absolutePath)
+                } else {
+                    @Suppress("DEPRECATION")
+                    BitmapRegionDecoder.newInstance(file.absolutePath, false)
+                }
+            }.getOrNull()?.also { created ->
+                synchronized(regionDecoderPoolLock) { regionDecoderPool[decoderKey] = created }
+            } ?: return@synchronized null
 
             runCatching {
                 val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
@@ -472,11 +504,20 @@ class IgonsoEngine(context: Context) {
     }
 
     fun updateNetworkConfig(config: EhNetworkConfig) {
+        val prev = transport.config
         settings.saveNetworkConfig(config)
         transport.updateConfig(config)
         apiClient.multiIpRacer.evictAll()
         apiClient.clearShowkeyCache()
-        readerPipeline.resetOriginGpCircuit()
+        // Flush context-bound metadata & stale browse cache when site or routing mode changes
+        readerPipeline.invalidateForContextChange()
+        if (prev.site != config.site) {
+            settings.clearBrowseSnapshot()
+        }
+        if (prev.routingMode != config.routingMode) {
+            // Avoid direct-ISP blacklisted H@H clusters carrying over into proxy mode (and vice versa)
+            hathHealth.clear()
+        }
     }
 
     fun getCachedCoverBitmap(url: String, sprite: SpriteRegion? = null): Bitmap? {
@@ -526,9 +567,14 @@ class IgonsoEngine(context: Context) {
     }
 
     fun updateAuthCookie(cookie: EhAuthCookie) {
-        cookieJar.updateAuthCookie(cookie)
+        val prevMember = cookieJar.authCookie.memberId
+        val accountChanged = prevMember != cookie.memberId
+        cookieJar.updateAuthCookie(cookie, clearExtraSession = accountChanged)
         apiClient.clearShowkeyCache()
-        readerPipeline.resetOriginGpCircuit()
+        readerPipeline.invalidateForContextChange()
+        if (accountChanged) {
+            settings.clearBrowseSnapshot()
+        }
     }
 
     fun getCachedPageMedia(gid: Long, pageIndex: Int): DecodedReaderMedia? =
@@ -541,13 +587,15 @@ class IgonsoEngine(context: Context) {
         pageMediaCache.remove("p:$gid:$pageIndex")
     }
 
-    /** Evicts cached reader disk & RAM pages (plus region tiles) for a single gallery. */
+    /** Evicts cached reader disk & RAM pages (plus region tiles, decoders & meta) for a single gallery. */
     fun clearReaderCacheForGallery(gid: Long) {
         val prefix = "p:$gid:"
         pageMediaCache.snapshot().keys.filter { it.startsWith(prefix) }.forEach { pageMediaCache.remove(it) }
         val diskPrefix = "eh_${gid}_p"
         val pathMarker = "${File.separator}$diskPrefix"
         regionTileCache.snapshot().keys.filter { it.contains(pathMarker) }.forEach { regionTileCache.remove(it) }
+        persistExecutor.execute { clearRegionDecodersForPrefix(pathMarker) }
+        readerPipeline.invalidateGalleryMeta(gid)
         readerCacheDir.listFiles { f -> f.isFile && f.name.startsWith(diskPrefix) }?.forEach { it.delete() }
     }
 
