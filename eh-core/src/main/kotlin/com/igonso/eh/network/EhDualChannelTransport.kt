@@ -155,13 +155,36 @@ class EhDualChannelTransport(
         runCatching { evictExecutor.shutdownNow() }
     }
 
+    /**
+     * Proxy-aware DNS selection:
+     * - HTTP / SYSTEM proxy: OkHttp sends `CONNECT host:port` directly to the proxy without resolving
+     *   target domains locally; using `Dns.SYSTEM` resolves only the proxy host (zero DoH leak).
+     * - SOCKS5 proxy: OkHttp resolves target hosts locally BEFORE passing the IP to SOCKS5; using
+     *   `Dns.SYSTEM` in Mainland China returns GFW-poisoned IPs for EH/EX! Route target domains
+     *   through anti-poisoning [dohDns] while keeping the proxy's own host / LAN hosts on `Dns.SYSTEM`.
+     */
+    internal fun dnsForProxiedClient(cfg: EhNetworkConfig): Dns {
+        if (cfg.proxy.type != EhProxyType.SOCKS5) return Dns.SYSTEM
+        val proxyHost = cfg.proxy.host.trim().lowercase()
+        return Dns { hostname ->
+            val h = hostname.trim().lowercase()
+            val isLocalOrProxy = h == proxyHost ||
+                h == "localhost" ||
+                h == "127.0.0.1" ||
+                h == "::1" ||
+                !h.contains('.') ||
+                h.endsWith(".local") ||
+                h.endsWith(".lan")
+            if (isLocalOrProxy) Dns.SYSTEM.lookup(hostname) else dohDns.lookup(hostname)
+        }
+    }
+
     private fun buildControlClient(cfg: EhNetworkConfig): OkHttpClient {
         val dispatcher = Dispatcher().apply {
             maxRequests = 48
             maxRequestsPerHost = 16
         }
-        // In proxy modes, avoid leaking target/LAN-proxy hostnames to domestic public DoH servers
-        val effectiveDns = if (cfg.routingMode == EhRoutingMode.DIRECT_DOH) dohDns else Dns.SYSTEM
+        val effectiveDns = if (cfg.routingMode == EhRoutingMode.DIRECT_DOH) dohDns else dnsForProxiedClient(cfg)
         val builder = OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .connectionPool(controlPool)
@@ -204,7 +227,7 @@ class EhDualChannelTransport(
             maxRequests = 48
             maxRequestsPerHost = 12
         }
-        val effectiveDns = if (cfg.routingMode == EhRoutingMode.FULL_PROXY) Dns.SYSTEM else dohDns
+        val effectiveDns = if (cfg.routingMode == EhRoutingMode.FULL_PROXY) dnsForProxiedClient(cfg) else dohDns
         val builder = OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .connectionPool(hathPool)
@@ -242,7 +265,7 @@ class EhDualChannelTransport(
                 maxRequestsPerHost = 6
             })
             .connectionPool(proxyFallbackPool)
-            .dns(Dns.SYSTEM)
+            .dns(dnsForProxiedClient(cfg))
             .eventListenerFactory(
                 diagnostics.createEventListenerFactory(
                     channel = "HATH-PROXY",

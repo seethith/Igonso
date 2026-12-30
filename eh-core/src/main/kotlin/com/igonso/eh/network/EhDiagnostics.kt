@@ -308,10 +308,10 @@ object EhDirectMatrixProber {
         timeoutMs: Int = 3_500,
     ): List<EhIpProbeEntry> = coroutineScope {
         val targets = listOf(
-            "e-hentai.org" to EhBuiltinHosts.defaultHostIps["e-hentai.org"].orEmpty(),
-            "exhentai.org" to EhBuiltinHosts.defaultHostIps["exhentai.org"].orEmpty().take(6),
-            "ehgt.org" to EhBuiltinHosts.defaultHostIps["ehgt.org"].orEmpty(),
-            "api.e-hentai.org" to EhBuiltinHosts.defaultHostIps["api.e-hentai.org"].orEmpty().take(4),
+            "e-hentai.org" to EhBuiltinHosts.ipsFor("e-hentai.org").orEmpty().take(6),
+            "exhentai.org" to EhBuiltinHosts.ipsFor("exhentai.org").orEmpty().take(6),
+            "ehgt.org" to EhBuiltinHosts.ipsFor("ehgt.org").orEmpty().take(6),
+            "api.e-hentai.org" to EhBuiltinHosts.ipsFor("api.e-hentai.org").orEmpty().take(6),
         )
         val jobs = targets.flatMap { (host, ips) ->
             ips.map { ip ->
@@ -329,6 +329,57 @@ object EhDirectMatrixProber {
         jobs.awaitAll().sortedWith(
             compareBy<EhIpProbeEntry>({ it.host }, { if (it.reachable) 0 else 1 }, { it.tcpMs + it.tlsMs })
         )
+    }
+
+    /**
+     * Zero-maintenance dynamic IP self-healing:
+     * 1. Resolves core E-Hentai / ExHentai / ehgt / API domains via DoH (bypassing static builtin pool)
+     * 2. Rejects any poisoned IP immediately
+     * 3. Strictly verifies every candidate IP via full TLS + System TrustManager + RFC 6125 SAN + HTTP HEAD
+     * 4. Only cryptographically verified & reachable IPs are merged into [EhBuiltinHosts] and ranked.
+     */
+    suspend fun discoverAndVerifyFreshIps(
+        dohDns: EhDohDns,
+        ranker: EhIpHealthRanker,
+        sniLess: Boolean = true,
+        timeoutMs: Int = 3_500,
+        targetHosts: List<String> = listOf("e-hentai.org", "api.e-hentai.org", "ehgt.org", "exhentai.org"),
+        replaceExistingForVerifiedHosts: Boolean = false,
+    ): Map<String, List<String>> = coroutineScope {
+        val verifiedByHost = java.util.concurrent.ConcurrentHashMap<String, MutableList<String>>()
+        val candidateJobs = targetHosts.map { host ->
+            async(Dispatchers.IO) {
+                val staticSet = EhBuiltinHosts.defaultHostIps[host].orEmpty().toSet()
+                val discovered = dohDns.resolveViaDohBypassingBuiltin(host)
+                    .filter { ip -> ip !in staticSet }
+                    .take(4)
+                host to discovered
+            }
+        }.awaitAll()
+
+        val probeJobs = candidateJobs.flatMap { (host, ips) ->
+            ips.map { ip ->
+                async(Dispatchers.IO) {
+                    val res = probeSingleIp(host, ip, sniLess, timeoutMs)
+                    if (res.reachable && res.certSanMatched) {
+                        ranker.recordSuccess(ip, (res.tcpMs + res.tlsMs).coerceAtLeast(1L))
+                        verifiedByHost.computeIfAbsent(host) { java.util.Collections.synchronizedList(mutableListOf()) }
+                            .add(ip)
+                    }
+                }
+            }
+        }
+        probeJobs.awaitAll()
+
+        val snapshot = verifiedByHost.entries.associate { (k, v) -> k to v.distinct() }
+        if (snapshot.isNotEmpty()) {
+            if (replaceExistingForVerifiedHosts) {
+                EhBuiltinHosts.replaceDynamicIpsForHosts(snapshot)
+            } else {
+                EhBuiltinHosts.mergeVerifiedDynamicIps(snapshot)
+            }
+        }
+        snapshot
     }
 
     private fun matchesSanHostRfc6125(host: String, pattern: String): Boolean {

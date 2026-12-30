@@ -61,6 +61,75 @@ object EhBuiltinHosts {
         "t.ehgt.org" to ehgtLiveIps,
     )
 
+    private val allowedDynamicHosts = setOf(
+        "e-hentai.org",
+        "api.e-hentai.org",
+        "exhentai.org",
+        "ehgt.org",
+    )
+
+    // Verified runtime dynamic IP overlay (populated ONLY after TLS + System TrustManager + SAN verification)
+    private val dynamicHostIps = ConcurrentHashMap<String, List<String>>()
+
+    fun mergeVerifiedDynamicIps(hostIps: Map<String, List<String>>): Int {
+        var added = 0
+        hostIps.forEach { (rawHost, rawIps) ->
+            val host = rawHost.trim().lowercase()
+            if (host !in allowedDynamicHosts) return@forEach
+            val clean = rawIps.map { it.trim() }
+                .filter { ip -> isValidIpLiteral(ip) && !isLikelyPoisonedForEh(host, ip) }
+                .distinct()
+            if (clean.isEmpty()) return@forEach
+            val prev = dynamicHostIps[host].orEmpty()
+            val prevSet = prev.toSet()
+            // Prepend newly verified IPs so fresh self-healed endpoints always evict the oldest entries once cap (12) is reached
+            val merged = (clean + prev).distinct().take(12)
+            dynamicHostIps[host] = merged
+            added += merged.count { it !in prevSet }
+        }
+        return added
+    }
+
+    /** Replaces dynamic IPs ONLY for hosts that have at least one newly verified IP (used when self-healing dead hosts). */
+    fun replaceDynamicIpsForHosts(hostIps: Map<String, List<String>>): Int {
+        var updatedCount = 0
+        hostIps.forEach { (rawHost, rawIps) ->
+            val host = rawHost.trim().lowercase()
+            if (host !in allowedDynamicHosts) return@forEach
+            val clean = rawIps.map { it.trim() }
+                .filter { ip -> isValidIpLiteral(ip) && !isLikelyPoisonedForEh(host, ip) }
+                .distinct()
+                .take(12)
+            if (clean.isEmpty()) return@forEach
+            dynamicHostIps[host] = clean
+            updatedCount += clean.size
+        }
+        return updatedCount
+    }
+
+    fun replaceDynamicIps(hostIps: Map<String, List<String>>) {
+        dynamicHostIps.clear()
+        mergeVerifiedDynamicIps(hostIps)
+    }
+
+    fun snapshotDynamicIps(): Map<String, List<String>> =
+        dynamicHostIps.entries.associate { (k, v) -> k to v.toList() }
+
+    fun clearDynamicIps() {
+        dynamicHostIps.clear()
+    }
+
+    private fun isValidIpLiteral(raw: String): Boolean {
+        if (raw.isBlank() || raw.contains('/') || raw.contains(' ')) return false
+        val v4 = raw.split('.')
+        if (v4.size == 4 && v4.all { s ->
+                s.isNotEmpty() && s.length <= 3 && s.all(Char::isDigit) && s.toIntOrNull()?.let { it in 0..255 } == true
+            }
+        ) return true
+        return raw.count { it == ':' } >= 2 &&
+            raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+    }
+
     fun isHathHost(hostname: String): Boolean =
         hostname.trim().lowercase().endsWith(".hath.network")
 
@@ -91,13 +160,22 @@ object EhBuiltinHosts {
     fun ipsFor(hostname: String): List<String>? {
         val h = hostname.trim().lowercase()
         if (h == "upld.e-hentai.org" || h == "upld.exhentai.org") return null
-        defaultHostIps[h]?.let { return it }
-        return when {
-            h.endsWith(".ehgt.org") -> ehgtLiveIps
-            h.endsWith(".exhentai.org") -> exOriginIps
-            h.endsWith(".e-hentai.org") -> ehFrontendIps
+        val canonicalKey = when {
+            h == "api.e-hentai.org" -> "api.e-hentai.org"
+            h == "ehgt.org" || h.endsWith(".ehgt.org") -> "ehgt.org"
+            h == "exhentai.org" || h.endsWith(".exhentai.org") -> "exhentai.org"
+            h == "e-hentai.org" || h.endsWith(".e-hentai.org") -> "e-hentai.org"
             else -> null
         }
+        val staticPool = defaultHostIps[h] ?: when (canonicalKey) {
+            "ehgt.org" -> ehgtLiveIps
+            "exhentai.org" -> exOriginIps
+            "e-hentai.org" -> ehFrontendIps
+            "api.e-hentai.org" -> ehApiIps
+            else -> null
+        } ?: return null
+        val dynamicPool = canonicalKey?.let { dynamicHostIps[it] }.orEmpty()
+        return if (dynamicPool.isEmpty()) staticPool else (dynamicPool + staticPool).distinct()
     }
 
     private val knownPoisonPrefixes = listOf(

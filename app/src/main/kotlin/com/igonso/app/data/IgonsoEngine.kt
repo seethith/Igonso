@@ -17,12 +17,16 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.util.LruCache
+import com.igonso.app.data.store.AtomicJsonFileStore
+import com.igonso.app.data.store.DynamicIpPoolDto
+import com.igonso.app.data.store.StoreEnvelope
 import com.igonso.app.service.IgonsoDownloadService
 import com.igonso.eh.model.EhAuthCookie
 import com.igonso.eh.model.EhNetworkConfig
 import com.igonso.eh.model.EhRoutingMode
 import com.igonso.eh.model.PageTokenEntry
 import com.igonso.eh.model.SpriteRegion
+import com.igonso.eh.network.EhBuiltinHosts
 import com.igonso.eh.network.EhCookieJar
 import com.igonso.eh.network.EhDirectMatrixProber
 import com.igonso.eh.network.EhDualChannelTransport
@@ -105,6 +109,11 @@ class IgonsoEngine(context: Context) {
         Thread(r, "igonso-hath-persist").apply { isDaemon = true }
     }
     private val hathHealthFile = File(appContext.filesDir, "hath_health_cache.json")
+    private val dynamicIpPoolStore = AtomicJsonFileStore(
+        targetFile = File(File(appContext.filesDir, "store"), "dynamic_ip_pool.json"),
+        serializer = StoreEnvelope.serializer(DynamicIpPoolDto.serializer()),
+    )
+    private val lastDynamicIpRefreshMs = AtomicLong(0L)
 
     val hathHealth: HathNodeHealthRegistry = HathNodeHealthRegistry(
         onStateChanged = { persistHathHealthAsync() },
@@ -216,8 +225,18 @@ class IgonsoEngine(context: Context) {
         regionTileCacheBudgetBytes = ((heapMb * 1024L * 1024L * 4L) / 100L)
             .coerceIn(12L * 1024L * 1024L, 32L * 1024L * 1024L).toInt()
 
-        // Load persisted H@H health & 60,000+ EhTagTranslation DB asynchronously (zero Main-thread disk I/O!)
+        // Load persisted H@H health, verified dynamic direct IPs & 60,000+ EhTagTranslation DB asynchronously
         persistExecutor.execute {
+            runCatching {
+                val env = dynamicIpPoolStore.readOrNull()
+                if (env != null) {
+                    val ageMs = System.currentTimeMillis() - env.data.updatedAtMs
+                    if (ageMs in 0L..DYNAMIC_IP_TTL_MS && env.data.hostIps.isNotEmpty()) {
+                        EhBuiltinHosts.replaceDynamicIps(env.data.hostIps)
+                        lastDynamicIpRefreshMs.set(env.data.updatedAtMs)
+                    }
+                }
+            }
             runCatching {
                 if (hathHealthFile.exists() && hathHealthFile.length() > 2L) {
                     hathHealth.importPersistentJson(hathHealthFile.readText())
@@ -285,12 +304,62 @@ class IgonsoEngine(context: Context) {
             val currentCfg = transport.config
             if (currentCfg.routingMode != EhRoutingMode.DIRECT_DOH || !currentCfg.useBuiltinHosts) return@launch
             runCatching {
-                EhDirectMatrixProber.probeAllBuiltinHosts(
+                val results = EhDirectMatrixProber.probeAllBuiltinHosts(
                     ranker = transport.ipRanker,
                     sniLess = currentCfg.sniBypassEnabled,
                 )
+                val deadHosts = results.groupBy { it.host }
+                    .filterValues { list -> list.none { it.reachable } }
+                    .keys
+                    .toList()
+                val stalePool = (System.currentTimeMillis() - lastDynamicIpRefreshMs.get()) >= DYNAMIC_IP_REFRESH_INTERVAL_MS
+                if (deadHosts.isNotEmpty()) {
+                    refreshDynamicDirectIpPool(
+                        force = true,
+                        targetHosts = deadHosts,
+                        replaceVerifiedHosts = true,
+                    )
+                } else if (stalePool) {
+                    refreshDynamicDirectIpPool(force = false)
+                }
             }
         }
+    }
+
+    /**
+     * Discovers fresh candidate IPs via DoH and merges ONLY cryptographically verified (System
+     * TrustManager + RFC 6125 SAN + HTTP HEAD) IPs into [EhBuiltinHosts] and atomic disk storage.
+     */
+    suspend fun refreshDynamicDirectIpPool(
+        force: Boolean = false,
+        targetHosts: List<String> = listOf("e-hentai.org", "api.e-hentai.org", "ehgt.org", "exhentai.org"),
+        replaceVerifiedHosts: Boolean = false,
+    ): Int = withContext(Dispatchers.IO) {
+        val cfg = transport.config
+        if (cfg.routingMode != EhRoutingMode.DIRECT_DOH || !cfg.useBuiltinHosts || !cfg.dohEnabled) return@withContext 0
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastDynamicIpRefreshMs.get()) < DYNAMIC_IP_REFRESH_INTERVAL_MS) {
+            return@withContext 0
+        }
+        val verified = EhDirectMatrixProber.discoverAndVerifyFreshIps(
+            dohDns = transport.dohDns,
+            ranker = transport.ipRanker,
+            sniLess = cfg.sniBypassEnabled,
+            targetHosts = targetHosts,
+            replaceExistingForVerifiedHosts = replaceVerifiedHosts,
+        )
+        lastDynamicIpRefreshMs.set(now)
+        val snapshot = EhBuiltinHosts.snapshotDynamicIps()
+        if (snapshot.isNotEmpty()) {
+            dynamicIpPoolStore.write(
+                StoreEnvelope(
+                    schemaVersion = 1,
+                    updatedAtMs = now,
+                    data = DynamicIpPoolDto(updatedAtMs = now, hostIps = snapshot),
+                )
+            )
+        }
+        verified.values.sumOf { it.size }
     }
 
     // LruCache for covers & cropped sprite previews (dynamically sized, never double-stores raw sheets)
@@ -326,37 +395,21 @@ class IgonsoEngine(context: Context) {
             if (value.isRecycled) 1 else value.allocationByteCount.coerceAtLeast(1)
     }
 
-    // Bounded pool of up to 4 open BitmapRegionDecoders with per-file locks so fast webtoon scrolling never serializes!
-    private val regionDecoderPoolLock = Any()
+    // Bounded pool of up to 4 open BitmapRegionDecoders with reference-counted leases & per-file
+    // locks so eviction / onTrimMemory NEVER recycles a decoder while another thread is decoding!
     private val regionFileLocks = Array(16) { Any() }
-    private val regionDecoderPool = object : LinkedHashMap<String, BitmapRegionDecoder>(6, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BitmapRegionDecoder>?): Boolean {
-            if (size > 4) {
-                runCatching { eldest?.value?.recycle() }
-                return true
-            }
-            return false
-        }
-    }
+    private val regionDecoderPool = RefCountedLruPool<String, BitmapRegionDecoder>(
+        maxEntries = 4,
+        isAlive = { !it.isRecycled },
+        onRecycle = { decoder -> runCatching { decoder.recycle() } },
+    )
 
     private fun clearRegionDecoders() {
-        synchronized(regionDecoderPoolLock) {
-            regionDecoderPool.values.forEach { runCatching { it.recycle() } }
-            regionDecoderPool.clear()
-        }
+        regionDecoderPool.clear()
     }
 
     private fun clearRegionDecodersForPrefix(pathMarker: String) {
-        synchronized(regionDecoderPoolLock) {
-            val it = regionDecoderPool.entries.iterator()
-            while (it.hasNext()) {
-                val entry = it.next()
-                if (entry.key.contains(pathMarker)) {
-                    runCatching { entry.value.recycle() }
-                    it.remove()
-                }
-            }
-        }
+        regionDecoderPool.removeMatching { key -> key.contains(pathMarker) }
     }
 
     private fun clearRegionDecodersAsync() {
@@ -417,23 +470,23 @@ class IgonsoEngine(context: Context) {
         val fileLock = regionFileLocks[(decoderKey.hashCode() and 0x7FFFFFFF) % regionFileLocks.size]
         val decoded = synchronized(fileLock) {
             regionTileCache.get(key)?.takeIf { !it.isRecycled }?.let { return@synchronized it }
-            val decoder = synchronized(regionDecoderPoolLock) {
-                regionDecoderPool[decoderKey]?.takeIf { !it.isRecycled }
-            } ?: runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    BitmapRegionDecoder.newInstance(file.absolutePath)
-                } else {
-                    @Suppress("DEPRECATION")
-                    BitmapRegionDecoder.newInstance(file.absolutePath, false)
-                }
-            }.getOrNull()?.also { created ->
-                synchronized(regionDecoderPoolLock) { regionDecoderPool[decoderKey] = created }
-            } ?: return@synchronized null
-
-            runCatching {
-                val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
-                decoder.decodeRegion(rect, opts)
-            }.getOrNull()
+            val lease = regionDecoderPool.acquire(decoderKey) ?: run {
+                val created = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        BitmapRegionDecoder.newInstance(file.absolutePath)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        BitmapRegionDecoder.newInstance(file.absolutePath, false)
+                    }
+                }.getOrNull() ?: return@synchronized null
+                regionDecoderPool.putAndAcquire(decoderKey, created)
+            }
+            lease.use { leased ->
+                runCatching {
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
+                    leased.value.decodeRegion(rect, opts)
+                }.getOrNull()
+            }
         }
         if (decoded != null && !decoded.isRecycled) {
             regionTileCache.put(key, decoded)
@@ -1095,5 +1148,7 @@ class IgonsoEngine(context: Context) {
         private const val TALL_WEBTOON_MIN_HEIGHT_PX = 2600
         private const val TALL_WEBTOON_RATIO = 2.5f
         private const val IP_WARMUP_MIN_INTERVAL_MS = 5L * 60L * 1_000L
+        private const val DYNAMIC_IP_REFRESH_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+        private const val DYNAMIC_IP_TTL_MS = 14L * 24L * 60L * 60L * 1_000L
     }
 }

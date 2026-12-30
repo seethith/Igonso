@@ -3,6 +3,10 @@ package com.igonso.app.data
 import android.graphics.BitmapFactory
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import com.igonso.app.data.store.AtomicJsonFileStore
+import com.igonso.app.data.store.DownloadGalleryTaskDto
+import com.igonso.app.data.store.OfflineGalleryDetailDto
+import com.igonso.app.data.store.StoreEnvelope
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.GalleryDetail
 import com.igonso.eh.model.GallerySummary
@@ -11,6 +15,7 @@ import com.igonso.eh.pipeline.EhReaderPipeline
 import com.igonso.eh.protocol.EhApiClient
 import com.igonso.eh.protocol.EhIpBannedException
 import com.igonso.eh.protocol.EhQuotaExceededException
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -101,9 +106,13 @@ class IgonsoDownloadManager(
     private val onCorruptCachedPage: ((gid: Long, pageIndex: Int) -> Unit)? = null,
     private val onActiveDownloadsStarted: (() -> Unit)? = null,
 ) {
-    private val gson = Gson()
+    private val legacyGson = Gson()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val indexFile = File(rootDir, "index.json")
+    private val indexStore = AtomicJsonFileStore(
+        targetFile = indexFile,
+        serializer = StoreEnvelope.serializer(ListSerializer(DownloadGalleryTaskDto.serializer())),
+    )
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     private val galleryConcurrencySemaphore = Semaphore(MAX_CONCURRENT_GALLERIES)
     private val taskOpLocks = Array(32) { Mutex() }
@@ -146,10 +155,19 @@ class IgonsoDownloadManager(
         return f.takeIf { it.exists() && it.length() > 64L }
     }
 
+    private fun detailStoreFor(gid: Long): AtomicJsonFileStore<StoreEnvelope<OfflineGalleryDetailDto>> =
+        AtomicJsonFileStore(
+            targetFile = File(galleryDir(gid), "detail.json"),
+            serializer = StoreEnvelope.serializer(OfflineGalleryDetailDto.serializer()),
+        )
+
     suspend fun loadOfflineDetail(gid: Long): GalleryDetail? = withContext(Dispatchers.IO) {
+        // Primary: crash-safe AtomicJsonFileStore (checks detail.json + rolling detail.json.bak)
+        detailStoreFor(gid).readOrNull()?.data?.toDomain()?.let { return@withContext it }
+        // Legacy fallback: v0.5.0/v0.5.1 raw Gson detail.json
         val f = File(galleryDir(gid), "detail.json")
         if (!f.exists() || f.length() <= 16L) return@withContext null
-        runCatching { gson.fromJson(f.readText(), GalleryDetail::class.java) }.getOrNull()
+        runCatching { legacyGson.fromJson(f.readText(), GalleryDetail::class.java) }.getOrNull()
     }
 
     fun markPageCorrupted(gid: Long, pageIndex: Int) {
@@ -672,15 +690,20 @@ class IgonsoDownloadManager(
     private fun persistOfflineDetailNow(detail: GalleryDetail) {
         runCatching {
             val dir = galleryDir(detail.gid).apply { mkdirs() }
-            val tmp = File(dir, "detail.tmp")
             val target = File(dir, "detail.json")
-            val oldSize = if (target.exists()) target.length() else 0L
-            tmp.writeText(gson.toJson(detail))
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-            val delta = target.length() - oldSize
+            val bak = File(dir, "detail.json.bak")
+            val oldSize = (if (target.exists()) target.length() else 0L) +
+                (if (bak.exists()) bak.length() else 0L)
+            detailStoreFor(detail.gid).write(
+                StoreEnvelope(
+                    schemaVersion = 1,
+                    updatedAtMs = System.currentTimeMillis(),
+                    data = OfflineGalleryDetailDto.fromDomain(detail),
+                )
+            )
+            val newSize = (if (target.exists()) target.length() else 0L) +
+                (if (bak.exists()) bak.length() else 0L)
+            val delta = newSize - oldSize
             if (delta != 0L) {
                 cachedDiskBytes.updateAndGet { cur -> (cur + delta).coerceAtLeast(0L) }
             }
@@ -750,35 +773,37 @@ class IgonsoDownloadManager(
                 pendingPersistJob?.cancel()
             }
             pendingPersistJob = null
-            runCatching {
-                val json = gson.toJson(_tasks.value)
-                val tmp = File(rootDir, "index.tmp")
-                tmp.writeText(json)
-                if (!tmp.renameTo(indexFile)) {
-                    tmp.copyTo(indexFile, overwrite = true)
-                    tmp.delete()
-                }
-            }
+            indexStore.write(
+                StoreEnvelope(
+                    schemaVersion = 1,
+                    updatedAtMs = System.currentTimeMillis(),
+                    data = _tasks.value.map(DownloadGalleryTaskDto::fromDomain),
+                )
+            )
         }
     }
 
-    @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS") // Gson UnsafeAllocator can populate Kotlin non-null fields with null
+    @Suppress("SENSELESS_COMPARISON", "USELESS_ELVIS") // Legacy Gson UnsafeAllocator fallback guard
     private fun loadPersistedIndex() {
-        if (!indexFile.exists()) return
+        // 1. Primary path: crash-safe AtomicJsonFileStore (automatically falls back to index.json.bak!)
+        val atomicEnvelope = indexStore.readOrNull()
+        if (atomicEnvelope != null) {
+            _tasks.value = atomicEnvelope.data.mapNotNull { dto ->
+                val domain = dto.toDomain() ?: return@mapNotNull null
+                reconcileTaskWithDisk(domain)
+            }
+            return
+        }
+
+        // 2. Seamless lossless migration from pre-v0.5.2 raw Gson JSON array
+        val legacyFile = listOf(indexFile, File(rootDir, "index.json.bak"))
+            .firstOrNull { it.exists() && it.length() > 2L } ?: return
         runCatching {
             val type = object : TypeToken<List<DownloadGalleryTask>>() {}.type
-            val raw: List<DownloadGalleryTask> = gson.fromJson(indexFile.readText(), type) ?: emptyList()
-            _tasks.value = raw.mapNotNull { t ->
+            val raw: List<DownloadGalleryTask> = legacyGson.fromJson(legacyFile.readText(), type) ?: emptyList()
+            val migrated = raw.mapNotNull { t ->
                 if (t == null || t.gid == 0L) return@mapNotNull null
-                val safeTotal = t.totalPages.coerceAtLeast(0)
-                val actual = countDownloadedPages(galleryDir(t.gid), safeTotal)
-                val rawStatus = t.status ?: DownloadStatus.PAUSED
-                val status = when {
-                    safeTotal > 0 && actual >= safeTotal -> DownloadStatus.COMPLETED
-                    rawStatus == DownloadStatus.DOWNLOADING || rawStatus == DownloadStatus.QUEUED -> DownloadStatus.PAUSED
-                    else -> rawStatus
-                }
-                DownloadGalleryTask(
+                val sanitized = DownloadGalleryTask(
                     gid = t.gid,
                     token = t.token.orEmpty(),
                     title = t.title.orEmpty(),
@@ -786,15 +811,36 @@ class IgonsoDownloadManager(
                     categoryName = t.categoryName.orEmpty().ifBlank { EhCategory.MISC.name },
                     rating = t.rating,
                     language = t.language.orEmpty(),
-                    totalPages = safeTotal,
-                    downloadedPages = actual,
+                    totalPages = t.totalPages.coerceAtLeast(0),
+                    downloadedPages = t.downloadedPages.coerceAtLeast(0),
                     failedPages = t.failedPages.coerceAtLeast(0),
-                    status = status,
+                    status = t.status ?: DownloadStatus.PAUSED,
                     lastError = t.lastError.orEmpty(),
                     updatedAtMs = t.updatedAtMs,
                 )
+                reconcileTaskWithDisk(sanitized)
+            }
+            _tasks.value = migrated
+            if (migrated.isNotEmpty()) {
+                persistIndexNow(fromDebouncedTimer = false)
             }
         }
+    }
+
+    private fun reconcileTaskWithDisk(t: DownloadGalleryTask): DownloadGalleryTask {
+        val safeTotal = t.totalPages.coerceAtLeast(0)
+        val actual = countDownloadedPages(galleryDir(t.gid), safeTotal)
+        val status = when {
+            safeTotal > 0 && actual >= safeTotal -> DownloadStatus.COMPLETED
+            t.status == DownloadStatus.DOWNLOADING || t.status == DownloadStatus.QUEUED -> DownloadStatus.PAUSED
+            else -> t.status
+        }
+        return t.copy(
+            totalPages = safeTotal,
+            downloadedPages = actual,
+            failedPages = t.failedPages.coerceAtLeast(0),
+            status = status,
+        )
     }
 
     private fun detectImageExtension(file: File): String {

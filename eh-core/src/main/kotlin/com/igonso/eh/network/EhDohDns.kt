@@ -70,6 +70,22 @@ class EhDohDns(
 
     fun isDohCircuitOpen(): Boolean = nowMillis() < dohCircuitOpenUntilMs.get()
 
+    /**
+     * Queries active DoH servers directly (bypassing built-in IP pool & local cache) and filters
+     * out known poisoned IPs. Used by background dynamic IP self-healing before TLS+SAN probing.
+     */
+    fun resolveViaDohBypassingBuiltin(hostname: String): List<String> {
+        val normalized = hostname.trim().lowercase()
+        if (normalized.isBlank() || isIpLiteral(normalized)) return emptyList()
+        if (!dohEnabledProvider() || isDohCircuitOpen()) return emptyList()
+        return runCatching {
+            queryDoh(normalized)
+                .mapNotNull { it.address.hostAddress }
+                .filter { ip -> !EhBuiltinHosts.isLikelyPoisonedForEh(normalized, ip) }
+                .distinct()
+        }.getOrDefault(emptyList())
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         val normalized = hostname.trim().lowercase()
         if (isIpLiteral(normalized)) {

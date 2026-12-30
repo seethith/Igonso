@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased (Overhaul)
+## v0.5.2 (2026-12-29)
+
+- **条漫解码池并发安全根治**：新增纯 JVM 可测的引用计数 LRU 池 `RefCountedLruPool`，`BitmapRegionDecoder` 在驱逐与 `onTrimMemory()` 时若仍有线程在解码则自动延迟至 `lease.close()` 后安全 `recycle()`，彻底消除条漫切片偶发白块与原生层隐患。
+- **离线书架索引防损坏升级**：`IgonsoDownloadManager` 的 `index.json` 与 `detail.json` 迁入 `AtomicJsonFileStore`（`kotlinx.serialization` + `fd.sync()` + `.bak` 滚动兜底），并支持旧版 Gson 索引无损自动迁移。
+- **动态直连 IP 池自愈与 SOCKS5 防污染**：`EhBuiltinHosts` 新增动态 IP 覆盖层（新验证 IP 优先置顶并淘汰最旧项，死节点自愈支持按域名替换），`EhDirectMatrixProber.discoverAndVerifyFreshIps()` 支持静默后台探活（遵守 DoH 开关与熔断状态，仅允许通过系统证书链 + RFC 6125 SAN 校验的新 IP 入池并持久化）；SOCKS5 代理模式自动隔离本地/LAN 代理域名与防污染 DoH 解析。
+- **阅读器界面模块化收口**：将 2,603 行 `ReaderScreen.kt` 拆分为 `ReaderScreen.kt`（约 980 行主协调器）与 `ui/screens/reader/` 下 4 个独立职责文件（`ReaderModels` / `ReaderPagerCanvas` / `ReaderWebtoonItems` / `ReaderOverlaysAndSheets`）。
+
+## v0.5.1 (2026-12-29)
 
 ### `:eh-core` 后端引擎与协议安全
 - **协议与解析修复**：补全 `509s.gif` 检测、列表画廊云端收藏槽位（颜色/图标）解析、`\u00A0` 语言分隔、带空格上传者种子解析、评论换行保留、`prevPagePtoken` 链式提取以及限流异常（`EhRateLimitException`）。
