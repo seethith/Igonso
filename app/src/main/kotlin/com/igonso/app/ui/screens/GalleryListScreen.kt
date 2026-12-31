@@ -593,6 +593,7 @@ fun GalleryListScreen(
                     HitonseeLazyGridFastScrollOverlay(
                         gridState = gridState,
                         itemCount = session.items.size,
+                        columns = cols,
                         bottomPadding = 12.dp,
                     )
                 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.1 (2026-12-31)
+
+- **修复右侧快速滚动条偶发冻死不动的问题**：
+  - `HitonseeLazyGridFastScrollOverlay` 改用 `pointerInput(Unit)` + `rememberUpdatedState(travelPx)` + `try ... finally { isDragging = false }` 与 `DisposableEffect` 退场兜底，彻底根治手势被打断或轨道高度变化重启协程导致 `isDragging` 永久卡死为 `true`、滚动条完全不跟随列表滑动的问题；
+  - 探索、收藏、订阅、二级列表与历史记录 5 处全部传入精确列数 `columns`，测量行高时严格过滤顶部 Header 与底部全宽加载/重试 Footer，防止行高与列数缓存被污染；
+  - 使用 `derivedStateOf` 稳定驱动 GPU `graphicsLayer { translationY }`，保持 120Hz 零重组且每帧实时跟手。
+
 ## v1.0.0 (2026-12-31)
 
 首个正式稳定版（Android 11+，100 项纯 JVM 与 Android 单元测试全绿，R8 精简签名发布）。

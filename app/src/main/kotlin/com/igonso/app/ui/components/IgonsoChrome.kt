@@ -85,6 +85,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshState
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -1437,6 +1438,7 @@ internal fun computeDragScrollTarget(
 fun BoxScope.HitonseeLazyGridFastScrollOverlay(
     gridState: LazyGridState,
     itemCount: Int = -1,
+    columns: Int = 0,
     topPadding: Dp = 0.dp,
     bottomPadding: Dp = 0.dp,
     modifier: Modifier = Modifier,
@@ -1448,12 +1450,17 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
     val resolvedItemCount = if (itemCount >= 0) itemCount else gridState.layoutInfo.totalItemsCount
     val currentItemCount by rememberUpdatedState(resolvedItemCount)
     val currentHeaderOffset by rememberUpdatedState(headerOffset)
-    // 缓存最近一次有效行高与列数，避免顶部 header 刚离开视口的单帧瞬态跳变。
-    val cachedMetrics = remember { intArrayOf(0, 3) } // [rowStridePx, columns]
+    val currentExplicitColumns by rememberUpdatedState(columns.coerceAtLeast(0))
+    // 缓存最近一次有效行高与列数，切换列数时重置行高避免旧列高污染新布局。
+    val cachedMetrics = remember(columns) { intArrayOf(0, if (columns > 0) columns else 3) } // [rowStridePx, columns]
 
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
     var barVisible by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { isDragging = false }
+    }
 
     val scrolling = gridState.isScrollInProgress
     LaunchedEffect(scrolling, isDragging) {
@@ -1470,25 +1477,33 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
         val visible = layoutInfo.visibleItemsInfo
         var firstContent: LazyGridItemInfo? = null
         val offset = currentHeaderOffset
+        val contentEndExclusive = offset + currentItemCount
         for (i in visible.indices) {
             val item = visible[i]
-            if (item.index >= offset) {
+            // 严格过滤掉顶部 header 和底部 loading/retry footer，防止全宽条目把行高或列数污染成 1！
+            if (item.index in offset until contentEndExclusive) {
                 firstContent = item
                 break
             }
         }
+        val explicitCols = currentExplicitColumns
+        if (explicitCols > 0) {
+            cachedMetrics[1] = explicitCols
+        }
         if (firstContent != null) {
-            val topY = firstContent.offset.y
-            var cols = 0
-            for (i in visible.indices) {
-                val item = visible[i]
-                if (item.index >= offset && item.offset.y == topY) {
-                    cols++
-                }
-            }
             val stride = firstContent.size.height + layoutInfo.mainAxisItemSpacing
             if (stride > 0) cachedMetrics[0] = stride
-            if (cols > 0) cachedMetrics[1] = cols
+            if (explicitCols <= 0) {
+                val topY = firstContent.offset.y
+                var inferredCols = 0
+                for (i in visible.indices) {
+                    val item = visible[i]
+                    if (item.index in offset until contentEndExclusive && item.offset.y == topY) {
+                        inferredCols++
+                    }
+                }
+                if (inferredCols > 0) cachedMetrics[1] = inferredCols
+            }
         }
         val viewportPx = (
             layoutInfo.viewportEndOffset -
@@ -1497,6 +1512,26 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
                 layoutInfo.afterContentPadding
             ).coerceAtLeast(1)
         return Triple(cachedMetrics[0], cachedMetrics[1], viewportPx)
+    }
+
+    // 显式使用 derivedStateOf 追踪所有滚动与拖拽状态，保证 graphicsLayer 120Hz 零重组且永不漏刷新。
+    val scrollFractionState = remember(gridState, columns) {
+        derivedStateOf {
+            if (isDragging) {
+                dragFraction
+            } else {
+                val (stride, cols, viewportPx) = readLayoutMetrics()
+                computeGridScrollFraction(
+                    firstVisibleItemIndex = gridState.firstVisibleItemIndex,
+                    firstVisibleItemScrollOffset = gridState.firstVisibleItemScrollOffset,
+                    rowStridePx = stride,
+                    viewportHeightPx = viewportPx,
+                    totalContentCount = currentItemCount,
+                    headerOffset = currentHeaderOffset,
+                    columns = cols,
+                )
+            }
+        }
     }
 
     // 拖动时仅消费最新比例，带像素偏移平滑定位，避免堆积 scrollToItem 协程。
@@ -1570,38 +1605,30 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
     ) {
         val trackHeightPx = with(density) { maxHeight.toPx() }
         val travelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
-
-        fun readContinuousFraction(): Float {
-            if (isDragging) return dragFraction
-            val (stride, cols, viewportPx) = readLayoutMetrics()
-            return computeGridScrollFraction(
-                firstVisibleItemIndex = gridState.firstVisibleItemIndex,
-                firstVisibleItemScrollOffset = gridState.firstVisibleItemScrollOffset,
-                rowStridePx = stride,
-                viewportHeightPx = viewportPx,
-                totalContentCount = currentItemCount,
-                headerOffset = currentHeaderOffset,
-                columns = cols,
-            )
-        }
+        val currentTravelPx by rememberUpdatedState(travelPx)
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(travelPx) {
-                    detectVerticalDragGestures(
-                        onDragStart = { startOffset ->
-                            isDragging = true
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            dragFraction = ((startOffset.y - thumbHeightPx / 2f) / travelPx).coerceIn(0f, 1f)
-                        },
-                        onVerticalDrag = { change, _ ->
-                            change.consume()
-                            dragFraction = ((change.position.y - thumbHeightPx / 2f) / travelPx).coerceIn(0f, 1f)
-                        },
-                        onDragEnd = { isDragging = false },
-                        onDragCancel = { isDragging = false },
-                    )
+                .pointerInput(Unit) {
+                    try {
+                        detectVerticalDragGestures(
+                            onDragStart = { startOffset ->
+                                isDragging = true
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                dragFraction = ((startOffset.y - thumbHeightPx / 2f) / currentTravelPx).coerceIn(0f, 1f)
+                            },
+                            onVerticalDrag = { change, _ ->
+                                change.consume()
+                                dragFraction = ((change.position.y - thumbHeightPx / 2f) / currentTravelPx).coerceIn(0f, 1f)
+                            },
+                            onDragEnd = { isDragging = false },
+                            onDragCancel = { isDragging = false },
+                        )
+                    } finally {
+                        // 无论手势是被外层 Pager / 系统侧滑返回还是重组取消，确保永不把 isDragging 卡死为 true！
+                        isDragging = false
+                    }
                 },
         ) {
             // 纯 Draw/GPU 阶段位移：滚动全程零重组、零 Relayout，120Hz 丝滑跟手。
@@ -1609,7 +1636,7 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .graphicsLayer {
-                        translationY = readContinuousFraction() * travelPx
+                        translationY = scrollFractionState.value * currentTravelPx
                     }
                     .padding(end = 2.dp)
                     .width(thumbWidth)
@@ -1633,7 +1660,7 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
                         scaleX = s
                         scaleY = s
                         translationX = bubbleOffsetX + (1f - bubbleProgress) * bubbleSlideX
-                        translationY = dragFraction * travelPx
+                        translationY = dragFraction * currentTravelPx
                     },
                 shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),

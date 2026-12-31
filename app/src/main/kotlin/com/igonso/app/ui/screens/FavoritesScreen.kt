@@ -417,6 +417,7 @@ fun FavoritesScreen(
                         HitonseeLazyGridFastScrollOverlay(
                             gridState = watchedGridState,
                             itemCount = watchedState.items.size,
+                            columns = cols,
                             topPadding = topOverlayHeightDp,
                             bottomPadding = bottomPaddingDp.dp,
                         )
@@ -552,6 +553,7 @@ fun FavoritesScreen(
                         HitonseeLazyGridFastScrollOverlay(
                             gridState = favGridState,
                             itemCount = filteredFavItems.size,
+                            columns = cols,
                             topPadding = topOverlayHeightDp,
                             bottomPadding = (if (inSelectionMode) 76 else bottomPaddingDp).dp,
                         )

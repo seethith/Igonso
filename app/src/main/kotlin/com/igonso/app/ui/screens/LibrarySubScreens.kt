@@ -925,6 +925,7 @@ fun HistoryScreen(
                 HitonseeLazyGridFastScrollOverlay(
                     gridState = historyGridState,
                     itemCount = filtered.size,
+                    columns = cols,
                     bottomPadding = 12.dp,
                 )
             }

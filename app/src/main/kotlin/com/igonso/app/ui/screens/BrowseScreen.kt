@@ -656,6 +656,7 @@ fun BrowseScreen(
                     HitonseeLazyGridFastScrollOverlay(
                         gridState = gridState,
                         itemCount = state.items.size,
+                        columns = cols,
                         headerOffset = if (hasActiveFilterStrip) 1 else 0,
                         topPadding = topOverlayHeightDp,
                         bottomPadding = bottomPaddingDp.dp,
