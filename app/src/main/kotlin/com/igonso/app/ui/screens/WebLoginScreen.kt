@@ -21,7 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Refresh
@@ -48,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.igonso.app.ui.components.HitonseeDivider
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.eh.model.EhAuthCookie
 
@@ -144,9 +145,10 @@ fun WebLoginScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .background(OledColors.Background)
+                .padding(horizontal = 4.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = OledColors.TextPrimary)
@@ -155,7 +157,7 @@ fun WebLoginScreen(
                 Text(
                     text = "官方网页登录",
                     color = OledColors.TextPrimary,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
                     maxLines = 1,
                 )
@@ -172,16 +174,12 @@ fun WebLoginScreen(
                 )
             }
             IconButton(onClick = { webViewRef?.reload() }) {
-                Icon(
-                    Icons.Rounded.Refresh,
-                    contentDescription = "刷新",
-                    tint = OledColors.TextSecondary,
-                    modifier = Modifier.size(20.dp),
-                )
+                Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = OledColors.TextSecondary)
             }
             if (detectedCookieReady && !detectedHasEx) {
                 OutlinedButton(
                     onClick = { webViewRef?.loadUrl("https://exhentai.org/") },
+                    shape = CircleShape,
                 ) {
                     Text("拿里站", fontSize = 11.sp, maxLines = 1)
                 }
@@ -197,15 +195,17 @@ fun WebLoginScreen(
                         onCookiesExtracted(combined)
                     }
                 },
+                shape = CircleShape,
                 colors = if (detectedCookieReady) {
-                    ButtonDefaults.buttonColors(containerColor = OledColors.Success)
+                    ButtonDefaults.buttonColors(containerColor = OledColors.Success, contentColor = OledColors.Background)
                 } else {
                     ButtonDefaults.buttonColors()
                 },
             ) {
-                Text(if (detectedCookieReady) "一键同步" else "提取 Cookie", fontSize = 12.sp, maxLines = 1)
+                Text(if (detectedCookieReady) "一键同步" else "提取", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             }
         }
+        HitonseeDivider()
 
         if (loadProgress in 1..99) {
             LinearProgressIndicator(
@@ -303,5 +303,5 @@ internal fun isAllowedLoginHost(host: String): Boolean {
         h == "hcaptcha.com" || h.endsWith(".hcaptcha.com") ||
         h == "challenges.cloudflare.com" ||
         h == "recaptcha.net" || h.endsWith(".recaptcha.net") ||
-        h == "www.google.com" || h == "www.gstatic.com"
+        h == "www.google.com" || h.endsWith(".gstatic.com") || h == "www.gstatic.com"
 }

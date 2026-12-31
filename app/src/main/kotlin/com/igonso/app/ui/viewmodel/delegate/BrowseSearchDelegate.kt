@@ -2,12 +2,15 @@ package com.igonso.app.ui.viewmodel.delegate
 
 import com.igonso.app.data.IgonsoEngine
 import com.igonso.app.data.IgonsoUiPrefs
+import com.igonso.app.data.QuickSearchBookmark
 import com.igonso.app.ui.viewmodel.BrowseUiState
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.EhSite
+import com.igonso.eh.model.GallerySummary
 import com.igonso.eh.model.SearchQuery
 import com.igonso.eh.model.SearchTab
 import com.igonso.eh.model.ToplistPeriod
+import com.igonso.eh.tags.EhGalleryFilter
 import com.igonso.eh.tags.EhTagSuggestion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -47,7 +50,26 @@ internal class BrowseSearchDelegate(
                 engine.settings.loadBrowseSnapshot(initState.site, initState.tab)
             }
             if (cached.isNotEmpty() && _browse.value.items.isEmpty() && !_browse.value.isImageLookupResult) {
-                _browse.update { it.copy(items = cached) }
+                val filtered = applyLocalFilters(cached, _browse.value, uiPrefsProvider())
+                if (filtered.isNotEmpty()) {
+                    _browse.update { it.copy(items = filtered) }
+                }
+            }
+        }
+    }
+
+    /** Immediately removes newly blocked galleries from the currently displayed browse list. */
+    fun reapplyCurrentFilters() {
+        val state = _browse.value
+        if (state.items.isEmpty() || state.isImageLookupResult) return
+        val prefs = uiPrefsProvider()
+        val filtered = applyLocalFilters(state.items, state, prefs)
+        if (filtered.size != state.items.size) {
+            _browse.update {
+                it.copy(
+                    items = filtered,
+                    isEmptyResult = filtered.isEmpty() && !it.isLoading,
+                )
             }
         }
     }
@@ -58,6 +80,13 @@ internal class BrowseSearchDelegate(
 
     fun reloadSearchHistory() {
         _searchHistory.value = engine.settings.loadSearchHistory()
+    }
+
+    fun recordSearchHistory(query: String) {
+        val clean = query.trim()
+        if (clean.isNotEmpty()) {
+            _searchHistory.value = engine.settings.addSearchHistory(clean)
+        }
     }
 
     /** Keeps favorite badges on visible Browse cards immediately consistent after Detail/Reader favorite toggles. */
@@ -74,29 +103,42 @@ internal class BrowseSearchDelegate(
         toplistPage: Int = 0,
     ): SearchQuery {
         val prefs = uiPrefsProvider()
+        val effectiveOnlyChinese = state.onlyChineseOverride ?: prefs.onlyChinese
+        val effectiveHideAi = state.hideAiOverride ?: prefs.hideAi
         val effectiveKeyword = buildString {
             val k = state.keyword.trim()
             if (k.isNotEmpty()) append(k)
-            if (prefs.onlyChinese && state.tab != SearchTab.TOPLIST && !k.contains("language:chinese", ignoreCase = true)) {
+            if (effectiveOnlyChinese && state.tab != SearchTab.TOPLIST && !k.contains("language:chinese", ignoreCase = true)) {
                 if (isNotEmpty()) append(' ')
                 append("language:chinese$")
             }
         }
-        val excluded = buildList {
-            if (prefs.hideAi && state.tab != SearchTab.TOPLIST) add("other:\"ai generated$\"")
-            addAll(prefs.blockedTags)
+        val excluded = if (state.tab == SearchTab.TOPLIST) {
+            emptyList()
+        } else {
+            EhGalleryFilter.toServerExclusionTokens(
+                blockedTags = prefs.blockedTags,
+                hideAi = effectiveHideAi,
+                translator = engine.tagTranslator,
+            )
         }
+        // NEVER silently downgrade POPULAR to FRONT just because global prefs (onlyChinese/hideAi/blockedTags)
+        // are active — that caused "热门" and "最新" to show identical FRONT lists!
+        // Only switch POPULAR -> FRONT when the user explicitly entered a keyword or category/rating/page filter.
         val effectiveTab = if (state.tab == SearchTab.POPULAR &&
-            (effectiveKeyword.isNotBlank() ||
+            (state.keyword.isNotBlank() ||
                 state.selectedCategories.isNotEmpty() ||
                 state.minRating > 0 ||
                 state.minPages > 0 ||
                 state.maxPages > 0 ||
                 state.showExpunged ||
-                excluded.isNotEmpty())
+                !state.jump.isNullOrBlank() ||
+                state.range != null ||
+                !state.activeResumeCursor.isNullOrBlank())
         ) {
             SearchTab.FRONT
         } else state.tab
+        val effectiveCursor = nextCursor ?: state.activeResumeCursor
         return SearchQuery(
             tab = effectiveTab,
             toplistPeriod = state.toplistPeriod,
@@ -108,7 +150,9 @@ internal class BrowseSearchDelegate(
             maxPages = state.maxPages,
             showExpunged = state.showExpunged,
             excludedTags = excluded,
-            nextCursor = nextCursor,
+            nextCursor = effectiveCursor,
+            jump = if (nextCursor == null) state.jump else null,
+            range = if (nextCursor == null) state.range else null,
         )
     }
 
@@ -153,28 +197,57 @@ internal class BrowseSearchDelegate(
             }
             val query = buildEffectiveBrowseQuery(state, nextCursor = null, toplistPage = 0)
             runCatching { engine.apiClient.fetchGalleryList(query) }
-                .onSuccess { page ->
+                .onSuccess { firstPage ->
                     if (browseGeneration.get() != gen) return@onSuccess
+                    val prefs = uiPrefsProvider()
+                    var displayItems = enrichAndFilter(firstPage.items, state, prefs)
+                    var nextCursor = firstPage.nextCursor
+                    var currentToplistPage = 0
+                    var lastRawCount = firstPage.items.size
+
+                    // If local filtering wiped out page 1 completely, auto-advance up to 2 pages so users don't hit a false empty screen.
+                    var extraHops = 0
+                    while (displayItems.isEmpty() && lastRawCount > 0 && extraHops < 2) {
+                        val nextQuery = if (query.tab == SearchTab.TOPLIST) {
+                            if (currentToplistPage >= 199) break
+                            currentToplistPage += 1
+                            buildEffectiveBrowseQuery(state, toplistPage = currentToplistPage)
+                        } else {
+                            val c = nextCursor ?: break
+                            buildEffectiveBrowseQuery(state, nextCursor = c)
+                        }
+                        val nextPage = runCatching { engine.apiClient.fetchGalleryList(nextQuery) }.getOrNull() ?: break
+                        if (browseGeneration.get() != gen) return@onSuccess
+                        lastRawCount = nextPage.items.size
+                        nextCursor = nextPage.nextCursor
+                        displayItems = enrichAndFilter(nextPage.items, state, prefs)
+                        extraHops++
+                    }
+
                     _browse.update {
                         it.copy(
-                            items = page.items,
-                            nextCursor = page.nextCursor,
-                            toplistHasMore = page.items.isNotEmpty(),
+                            items = displayItems,
+                            nextCursor = nextCursor,
+                            toplistPage = currentToplistPage,
+                            toplistHasMore = lastRawCount > 0,
                             isLoading = false,
-                            isEmptyResult = page.items.isEmpty(),
+                            isEmptyResult = displayItems.isEmpty(),
                             error = "",
                         )
                     }
-                    if (page.items.isNotEmpty() &&
+                    if (displayItems.isNotEmpty() &&
                         state.keyword.isBlank() &&
                         state.selectedCategories.isEmpty() &&
                         state.minRating == 0 &&
                         state.minPages == 0 &&
                         state.maxPages == 0 &&
                         !state.showExpunged &&
+                        state.jump.isNullOrBlank() &&
+                        state.range == null &&
+                        state.activeResumeCursor.isNullOrBlank() &&
                         (state.tab == SearchTab.POPULAR || state.tab == SearchTab.FRONT)
                     ) {
-                        engine.settings.saveBrowseSnapshotAsync(engine.transport.config.site, state.tab, page.items)
+                        engine.settings.saveBrowseSnapshotAsync(engine.transport.config.site, state.tab, displayItems)
                     }
                 }
                 .onFailure { err ->
@@ -210,13 +283,14 @@ internal class BrowseSearchDelegate(
                 runCatching { engine.apiClient.fetchGalleryList(query) }
                     .onSuccess { page ->
                         if (browseGeneration.get() != gen) return@onSuccess
+                        val filteredPage = enrichAndFilter(page.items, state, uiPrefsProvider())
                         _browse.update { cur ->
                             val existing = cur.items.map { it.gid }.toHashSet()
-                            val appended = page.items.filter { it.gid !in existing }
+                            val appended = filteredPage.filter { it.gid !in existing }
                             cur.copy(
                                 items = cur.items + appended,
                                 toplistPage = nextPage,
-                                toplistHasMore = appended.isNotEmpty(),
+                                toplistHasMore = page.items.isNotEmpty(),
                                 isLoadingMore = false,
                                 loadMoreError = "",
                             )
@@ -240,9 +314,10 @@ internal class BrowseSearchDelegate(
             runCatching { engine.apiClient.fetchGalleryList(query) }
                 .onSuccess { page ->
                     if (browseGeneration.get() != gen) return@onSuccess
+                    val filteredPage = enrichAndFilter(page.items, state, uiPrefsProvider())
                     _browse.update { current ->
                         val existing = current.items.map { it.gid }.toHashSet()
-                        val appended = page.items.filter { it.gid !in existing }
+                        val appended = filteredPage.filter { it.gid !in existing }
                         current.copy(
                             items = current.items + appended,
                             nextCursor = page.nextCursor,
@@ -262,12 +337,19 @@ internal class BrowseSearchDelegate(
     }
 
     fun selectTab(tab: SearchTab) {
-        if (_browse.value.tab == tab && _browse.value.items.isNotEmpty() && !_browse.value.isImageLookupResult) return
+        if (_browse.value.tab == tab && _browse.value.items.isNotEmpty() && !_browse.value.isImageLookupResult &&
+            _browse.value.onlyChineseOverride == null && _browse.value.hideAiOverride == null
+        ) return
         _browse.update {
             it.copy(
                 tab = tab,
                 items = emptyList(),
                 nextCursor = null,
+                onlyChineseOverride = null,
+                hideAiOverride = null,
+                jump = null,
+                range = null,
+                activeResumeCursor = null,
                 toplistPage = 0,
                 toplistHasMore = true,
                 isImageLookupResult = false,
@@ -313,7 +395,66 @@ internal class BrowseSearchDelegate(
                 minPages = 0,
                 maxPages = 0,
                 showExpunged = false,
+                onlyChineseOverride = null,
+                hideAiOverride = null,
+                jump = null,
+                range = null,
+                activeResumeCursor = null,
                 isImageLookupResult = false,
+            )
+        }
+        refreshBrowse(clearExisting = true)
+    }
+
+    fun applyDateJump(jump: String?, range: Int?) {
+        val cleanJump = jump?.trim()?.takeIf { it.isNotEmpty() }
+        val safeRange = range?.takeIf { it in 0..100 }
+        _browse.update { cur ->
+            val nextTab = if (cur.tab == SearchTab.POPULAR || cur.tab == SearchTab.TOPLIST) SearchTab.FRONT else cur.tab
+            cur.copy(
+                tab = nextTab,
+                jump = cleanJump,
+                range = safeRange,
+                activeResumeCursor = null,
+                isImageLookupResult = false,
+            )
+        }
+        refreshBrowse(clearExisting = true)
+    }
+
+    fun clearDateJump() {
+        val cur = _browse.value
+        if (cur.jump.isNullOrBlank() && cur.range == null && cur.activeResumeCursor.isNullOrBlank()) return
+        _browse.update { it.copy(jump = null, range = null, activeResumeCursor = null) }
+        refreshBrowse(clearExisting = true)
+    }
+
+    fun applyQuickSearchBookmark(bm: QuickSearchBookmark) {
+        val targetTab = runCatching { SearchTab.valueOf(bm.tabName) }.getOrDefault(SearchTab.FRONT)
+        val targetPeriod = runCatching { ToplistPeriod.valueOf(bm.toplistPeriodName) }.getOrDefault(ToplistPeriod.YESTERDAY)
+        // NEVER overwrite global uiPrefs.onlyChinese / hideAi when jumping to a saved bookmark!
+        _browse.update {
+            it.copy(
+                tab = targetTab,
+                toplistPeriod = targetPeriod,
+                toplistPage = 0,
+                toplistHasMore = true,
+                keyword = bm.keyword,
+                suggestions = emptyList(),
+                selectedCategories = bm.categories(),
+                minRating = bm.minRating,
+                minPages = bm.minPages,
+                maxPages = bm.maxPages,
+                showExpunged = bm.showExpunged,
+                onlyChineseOverride = bm.onlyChinese,
+                hideAiOverride = bm.hideAi,
+                jump = bm.jump,
+                range = bm.range,
+                activeResumeCursor = bm.nextCursor,
+                isImageLookupResult = false,
+                isEmptyResult = false,
+                error = "",
+                loadMoreError = "",
             )
         }
         refreshBrowse(clearExisting = true)
@@ -341,6 +482,9 @@ internal class BrowseSearchDelegate(
                 minPages = safeMin,
                 maxPages = safeMax,
                 showExpunged = showExpunged,
+                onlyChineseOverride = null,
+                hideAiOverride = null,
+                activeResumeCursor = null,
                 isImageLookupResult = false,
             )
         }
@@ -371,6 +515,7 @@ internal class BrowseSearchDelegate(
                 minPages = safeMin,
                 maxPages = safeMax,
                 showExpunged = showExpunged,
+                activeResumeCursor = null,
                 isImageLookupResult = false,
             )
         }
@@ -466,6 +611,45 @@ internal class BrowseSearchDelegate(
             state.copy(selectedCategories = next)
         }
         refreshBrowse(clearExisting = true)
+    }
+
+    private suspend fun enrichAndFilter(
+        items: List<GallerySummary>,
+        state: BrowseUiState,
+        prefs: IgonsoUiPrefs,
+    ): List<GallerySummary> {
+        val effectiveOnlyChinese = state.onlyChineseOverride ?: prefs.onlyChinese
+        val effectiveHideAi = state.hideAiOverride ?: prefs.hideAi
+        val hasFilters = EhGalleryFilter.hasActiveFilters(
+            onlyChinese = effectiveOnlyChinese,
+            hideAi = effectiveHideAi,
+            blockedTags = prefs.blockedTags,
+        )
+        if (!hasFilters || items.isEmpty()) return items
+        val enriched = engine.enrichGalleryTagsIfNeeded(items, forceEnrichTagless = true)
+        return EhGalleryFilter.filterGalleries(
+            items = enriched,
+            onlyChinese = effectiveOnlyChinese,
+            hideAi = effectiveHideAi,
+            blockedTags = prefs.blockedTags,
+            translator = engine.tagTranslator,
+        )
+    }
+
+    private fun applyLocalFilters(
+        items: List<GallerySummary>,
+        state: BrowseUiState,
+        prefs: IgonsoUiPrefs,
+    ): List<GallerySummary> {
+        val effectiveOnlyChinese = state.onlyChineseOverride ?: prefs.onlyChinese
+        val effectiveHideAi = state.hideAiOverride ?: prefs.hideAi
+        return EhGalleryFilter.filterGalleries(
+            items = items,
+            onlyChinese = effectiveOnlyChinese,
+            hideAi = effectiveHideAi,
+            blockedTags = prefs.blockedTags,
+            translator = engine.tagTranslator,
+        )
     }
 
     private fun extractActiveTagFragment(text: String): String {

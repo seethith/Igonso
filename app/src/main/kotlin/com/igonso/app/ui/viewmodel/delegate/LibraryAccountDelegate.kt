@@ -7,28 +7,42 @@ import com.igonso.app.data.DownloadGalleryTask
 import com.igonso.app.data.IgonsoDownloadManager
 import com.igonso.app.data.IgonsoEngine
 import com.igonso.app.data.IgonsoUiPrefs
+import com.igonso.app.data.IgonsoWebDavClient
 import com.igonso.app.data.PageBookmark
+import com.igonso.app.data.QuickSearchBookmark
 import com.igonso.app.data.ReadHistoryEntry
 import com.igonso.app.data.StorageUsageStats
+import com.igonso.app.data.WebDavConfig
+import com.igonso.app.data.mergeWebDavSyncSnapshots
 import com.igonso.app.ui.theme.IgonsoPalette
 import com.igonso.app.ui.viewmodel.CbzExportProgress
 import com.igonso.app.ui.viewmodel.FavoritesUiState
+import com.igonso.app.ui.viewmodel.MyTagsUiState
 import com.igonso.app.ui.viewmodel.NetworkLabUiState
 import com.igonso.app.ui.viewmodel.ReaderMode
+import com.igonso.app.ui.viewmodel.WatchedUiState
 import com.igonso.app.ui.viewmodel.platform.AndroidMediaActions
 import com.igonso.eh.model.EhAuthCookie
 import com.igonso.eh.model.EhHathPolicy
+import com.igonso.eh.model.EhImageResampleSize
+import com.igonso.eh.model.EhMyTagEntry
 import com.igonso.eh.model.EhNetworkConfig
 import com.igonso.eh.model.EhProxyConfig
 import com.igonso.eh.model.EhProxyType
 import com.igonso.eh.model.EhRoutingMode
 import com.igonso.eh.model.EhSite
+import com.igonso.eh.model.FavoritesSortOrder
 import com.igonso.eh.model.GalleryDetail
+import com.igonso.eh.model.GallerySummary
+import com.igonso.eh.model.SearchQuery
+import com.igonso.eh.model.SearchTab
 import com.igonso.eh.tags.EhCommentFilter
+import com.igonso.eh.tags.EhGalleryFilter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,9 +64,12 @@ internal class LibraryAccountDelegate(
     private val onClearDetailCache: () -> Unit,
     private val onOpenOnlineReader: (GalleryDetail, Int) -> Unit,
     private val onOpenOfflineReader: (DownloadGalleryTask, Int) -> Unit,
+    private val onFiltersChanged: () -> Unit = {},
 ) {
     private var favoritesJob: Job? = null
     private var favoritesLoadMoreJob: Job? = null
+    private var watchedJob: Job? = null
+    private var watchedLoadMoreJob: Job? = null
 
     private val _uiPrefs = MutableStateFlow(engine.settings.loadUiPrefs())
     val uiPrefs: StateFlow<IgonsoUiPrefs> = _uiPrefs.asStateFlow()
@@ -77,6 +94,9 @@ internal class LibraryAccountDelegate(
     private val _pageBookmarks = MutableStateFlow(engine.settings.loadPageBookmarks())
     val pageBookmarks: StateFlow<List<PageBookmark>> = _pageBookmarks.asStateFlow()
 
+    private val _quickSearchBookmarks = MutableStateFlow(engine.settings.loadQuickSearchBookmarks())
+    val quickSearchBookmarks: StateFlow<List<QuickSearchBookmark>> = _quickSearchBookmarks.asStateFlow()
+
     private val _storageUsage = MutableStateFlow<StorageUsageStats?>(null)
     val storageUsage: StateFlow<StorageUsageStats?> = _storageUsage.asStateFlow()
 
@@ -85,6 +105,18 @@ internal class LibraryAccountDelegate(
 
     private val _favorites = MutableStateFlow(FavoritesUiState())
     val favorites: StateFlow<FavoritesUiState> = _favorites.asStateFlow()
+
+    private val _watched = MutableStateFlow(WatchedUiState())
+    val watched: StateFlow<WatchedUiState> = _watched.asStateFlow()
+
+    private val _myTags = MutableStateFlow(MyTagsUiState())
+    val myTags: StateFlow<MyTagsUiState> = _myTags.asStateFlow()
+
+    private val webDavClient = IgonsoWebDavClient()
+    private val _webDavConfig = MutableStateFlow(engine.settings.loadWebDavConfig())
+    val webDavConfig: StateFlow<WebDavConfig> = _webDavConfig.asStateFlow()
+    private val _webDavSyncing = MutableStateFlow(false)
+    val webDavSyncing: StateFlow<Boolean> = _webDavSyncing.asStateFlow()
 
     fun setReadHistory(list: List<ReadHistoryEntry>) {
         _readHistory.value = list
@@ -102,6 +134,400 @@ internal class LibraryAccountDelegate(
                 f.copy(items = f.items.map { if (it.gid == gid) it.copy(favoriteSlot = favcat) else it })
             }
         }
+        _watched.update { w ->
+            if (w.items.none { it.gid == gid }) w
+            else w.copy(items = w.items.map { if (it.gid == gid) it.copy(favoriteSlot = favcat) else it })
+        }
+    }
+
+    // ---- Watched Subscriptions (关注，位于收藏页) ----
+
+    fun refreshWatched(clearExisting: Boolean = false) {
+        watchedJob?.cancel()
+        watchedLoadMoreJob?.cancel()
+        if (!_lab.value.authCookie.isLoggedIn) {
+            _watched.value = WatchedUiState()
+            return
+        }
+        watchedJob = scope.launch {
+            _watched.update {
+                it.copy(
+                    items = if (clearExisting) emptyList() else it.items,
+                    nextCursor = if (clearExisting) null else it.nextCursor,
+                    isLoading = true,
+                    isLoadingMore = false,
+                    isEmptyResult = false,
+                    error = "",
+                    loadMoreError = "",
+                )
+            }
+            val prefs = _uiPrefs.value
+            val effectiveKw = if (prefs.onlyChinese) "language:chinese$" else ""
+            val excluded = EhGalleryFilter.toServerExclusionTokens(
+                blockedTags = prefs.blockedTags,
+                hideAi = prefs.hideAi,
+                translator = engine.tagTranslator,
+            )
+            runCatching {
+                engine.apiClient.fetchGalleryList(
+                    SearchQuery(
+                        tab = SearchTab.WATCHED,
+                        keyword = effectiveKw,
+                        excludedTags = excluded,
+                    )
+                )
+            }.onSuccess { page ->
+                val hasFilters = EhGalleryFilter.hasActiveFilters(prefs.onlyChinese, prefs.hideAi, prefs.blockedTags)
+                val enriched = engine.enrichGalleryTagsIfNeeded(page.items, forceEnrichTagless = hasFilters)
+                val filtered = EhGalleryFilter.filterGalleries(
+                    items = enriched,
+                    onlyChinese = prefs.onlyChinese,
+                    hideAi = prefs.hideAi,
+                    blockedTags = prefs.blockedTags,
+                    translator = engine.tagTranslator,
+                )
+                _watched.update {
+                    it.copy(
+                        items = filtered,
+                        nextCursor = page.nextCursor,
+                        isLoading = false,
+                        isEmptyResult = filtered.isEmpty(),
+                        hasLoadedOnce = true,
+                        error = "",
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _watched.update {
+                    it.copy(
+                        isLoading = false,
+                        hasLoadedOnce = true,
+                        error = err.message ?: err::class.java.simpleName,
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadMoreWatched() {
+        val state = _watched.value
+        val cursor = state.nextCursor ?: return
+        if (state.isLoading || state.isLoadingMore || !_lab.value.authCookie.isLoggedIn) return
+        watchedLoadMoreJob?.cancel()
+        watchedLoadMoreJob = scope.launch {
+            _watched.update { it.copy(isLoadingMore = true, loadMoreError = "") }
+            val prefs = _uiPrefs.value
+            val effectiveKw = if (prefs.onlyChinese) "language:chinese$" else ""
+            val excluded = EhGalleryFilter.toServerExclusionTokens(
+                blockedTags = prefs.blockedTags,
+                hideAi = prefs.hideAi,
+                translator = engine.tagTranslator,
+            )
+            runCatching {
+                engine.apiClient.fetchGalleryList(
+                    SearchQuery(
+                        tab = SearchTab.WATCHED,
+                        keyword = effectiveKw,
+                        excludedTags = excluded,
+                        nextCursor = cursor,
+                    )
+                )
+            }.onSuccess { page ->
+                val hasFilters = EhGalleryFilter.hasActiveFilters(prefs.onlyChinese, prefs.hideAi, prefs.blockedTags)
+                val enriched = engine.enrichGalleryTagsIfNeeded(page.items, forceEnrichTagless = hasFilters)
+                val filtered = EhGalleryFilter.filterGalleries(
+                    items = enriched,
+                    onlyChinese = prefs.onlyChinese,
+                    hideAi = prefs.hideAi,
+                    blockedTags = prefs.blockedTags,
+                    translator = engine.tagTranslator,
+                )
+                _watched.update { cur ->
+                    val existing = cur.items.mapTo(HashSet()) { it.gid }
+                    val appended = filtered.filter { it.gid !in existing }
+                    cur.copy(
+                        items = cur.items + appended,
+                        nextCursor = page.nextCursor,
+                        isLoadingMore = false,
+                        loadMoreError = "",
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _watched.update {
+                    it.copy(
+                        isLoadingMore = false,
+                        loadMoreError = err.message ?: err::class.java.simpleName,
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- Official E-Hentai My Tags (Watch / Hide) ----
+
+    fun loadMyTags(forceRefresh: Boolean = false) {
+        if (!_lab.value.authCookie.isLoggedIn) {
+            _myTags.value = MyTagsUiState(error = "请先登录 E-Hentai 账号")
+            return
+        }
+        if (!forceRefresh && _myTags.value.isLoading) return
+        scope.launch {
+            _myTags.update { it.copy(isLoading = true, error = "") }
+            runCatching { engine.apiClient.fetchMyTags() }
+                .onSuccess { page ->
+                    _myTags.value = MyTagsUiState(
+                        apiUid = page.apiUid,
+                        apiKey = page.apiKey,
+                        tags = page.tags,
+                        isLoading = false,
+                        hasLoadedOnce = true,
+                    )
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    _myTags.update {
+                        it.copy(isLoading = false, hasLoadedOnce = true, error = err.message ?: err::class.java.simpleName)
+                    }
+                }
+        }
+    }
+
+    fun addCloudMyTag(
+        rawTag: String,
+        watched: Boolean,
+        hidden: Boolean,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        if (!_lab.value.authCookie.isLoggedIn) {
+            onResult(false, "请先登录账号后再管理云端关注标签")
+            return
+        }
+        scope.launch {
+            _myTags.update { it.copy(isSubmitting = true, error = "") }
+            runCatching { engine.apiClient.addMyTag(rawTag, watched = watched, hidden = hidden) }
+                .onSuccess { page ->
+                    _myTags.value = MyTagsUiState(
+                        apiUid = page.apiUid,
+                        apiKey = page.apiKey,
+                        tags = page.tags,
+                        isLoading = false,
+                        isSubmitting = false,
+                        hasLoadedOnce = true,
+                    )
+                    if (watched && _watched.value.hasLoadedOnce) {
+                        refreshWatched(clearExisting = true)
+                    }
+                    val action = when {
+                        watched && hidden -> "关注并隐藏"
+                        watched -> "加入云端关注"
+                        hidden -> "加入云端隐藏"
+                        else -> "保存到 My Tags"
+                    }
+                    onResult(true, "已$action：$rawTag")
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    val msg = err.message ?: err::class.java.simpleName
+                    _myTags.update { it.copy(isSubmitting = false, error = msg) }
+                    onResult(false, msg)
+                }
+        }
+    }
+
+    fun toggleCloudMyTag(
+        entry: EhMyTagEntry,
+        watched: Boolean,
+        hidden: Boolean,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        val cur = _myTags.value
+        scope.launch {
+            _myTags.update { it.copy(isSubmitting = true, error = "") }
+            runCatching {
+                val (uid, key) = if (cur.apiUid > 0L && cur.apiKey.isNotBlank()) {
+                    cur.apiUid to cur.apiKey
+                } else {
+                    val fresh = engine.apiClient.fetchMyTags()
+                    fresh.apiUid to fresh.apiKey
+                }
+                engine.apiClient.updateMyTag(uid, key, entry.tagId, watched = watched, hidden = hidden, weight = entry.weight)
+            }.onSuccess {
+                _myTags.update { st ->
+                    st.copy(
+                        isSubmitting = false,
+                        tags = st.tags.map {
+                            if (it.tagId == entry.tagId) it.copy(watched = watched, hidden = hidden) else it
+                        },
+                    )
+                }
+                if (_watched.value.hasLoadedOnce) refreshWatched(clearExisting = true)
+                onResult(true, "已更新：${entry.tagName}")
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message ?: err::class.java.simpleName
+                _myTags.update { it.copy(isSubmitting = false, error = msg) }
+                onResult(false, msg)
+            }
+        }
+    }
+
+    fun deleteCloudMyTag(
+        tagId: Long,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        scope.launch {
+            _myTags.update { it.copy(isSubmitting = true, error = "") }
+            runCatching { engine.apiClient.deleteMyTags(listOf(tagId)) }
+                .onSuccess { page ->
+                    _myTags.value = MyTagsUiState(
+                        apiUid = page.apiUid,
+                        apiKey = page.apiKey,
+                        tags = page.tags,
+                        isLoading = false,
+                        isSubmitting = false,
+                        hasLoadedOnce = true,
+                    )
+                    if (_watched.value.hasLoadedOnce) refreshWatched(clearExisting = true)
+                    onResult(true, "已从云端移除该标签")
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    val msg = err.message ?: err::class.java.simpleName
+                    _myTags.update { it.copy(isSubmitting = false, error = msg) }
+                    onResult(false, msg)
+                }
+        }
+    }
+
+    // ---- Batch Cloud Favorites & Batch Offline Downloads ----
+
+    fun batchUpdateFavorites(
+        gids: List<Long>,
+        targetFavcat: Int?,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        if (!_lab.value.authCookie.isLoggedIn) {
+            onResult(false, "请先登录账号")
+            return
+        }
+        val targets = gids.distinct()
+        if (targets.isEmpty()) return
+        scope.launch {
+            runCatching { engine.apiClient.batchUpdateFavorites(targets, targetFavcat) }
+                .onSuccess {
+                    if (targetFavcat == null) {
+                        val removed = targets.toHashSet()
+                        _favorites.update { f -> f.copy(items = f.items.filterNot { it.gid in removed }) }
+                    }
+                    refreshFavorites(_favorites.value.selectedSlot, _favorites.value.keyword, clearExisting = false)
+                    val msg = if (targetFavcat == null) {
+                        "已批量取消收藏 ${targets.size} 本画廊"
+                    } else {
+                        val name = _favorites.value.folders.firstOrNull { it.slot == targetFavcat }?.name ?: "收藏夹 ${targetFavcat + 1}"
+                        "已移动 ${targets.size} 本画廊至「$name」"
+                    }
+                    onResult(true, msg)
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    onResult(false, "批量操作失败：${err.message ?: err::class.java.simpleName}")
+                }
+        }
+    }
+
+    fun batchEnqueueDownloads(
+        galleries: List<GallerySummary>,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        val targets = galleries.distinctBy { it.gid }
+        if (targets.isEmpty()) return
+        scope.launch {
+            var queued = 0
+            for (g in targets) {
+                val existing = engine.downloadManager.taskFor(g.gid)
+                if (existing != null) {
+                    if (existing.status == com.igonso.app.data.DownloadStatus.PAUSED ||
+                        existing.status == com.igonso.app.data.DownloadStatus.FAILED
+                    ) {
+                        engine.downloadManager.resume(g.gid)
+                        queued++
+                    }
+                    continue
+                }
+                val detail = runCatching { engine.apiClient.fetchGalleryDetail(g.gid, g.token, 0) }.getOrNull()
+                if (detail != null) {
+                    engine.downloadManager.enqueue(detail)
+                    queued++
+                }
+            }
+            onResult(queued > 0, if (queued > 0) "已加入 $queued 本到离线下载队列" else "所选画廊已在离线队列或加载详情失败")
+        }
+    }
+
+    fun batchPauseDownloads(gids: Collection<Long>) {
+        gids.forEach { engine.downloadManager.pause(it) }
+    }
+
+    fun batchResumeDownloads(gids: Collection<Long>) {
+        gids.forEach { engine.downloadManager.resume(it) }
+    }
+
+    fun batchDeleteDownloads(gids: Collection<Long>) {
+        gids.forEach { engine.downloadManager.delete(it) }
+    }
+
+    // ---- WebDAV Encrypted Two-Way Sync ----
+
+    fun saveWebDavConfig(config: WebDavConfig) {
+        engine.settings.saveWebDavConfig(config)
+        _webDavConfig.value = config
+    }
+
+    fun testWebDavConnection(config: WebDavConfig, onResult: (Boolean, String) -> Unit) {
+        scope.launch {
+            val res = webDavClient.testConnection(config)
+            res.onSuccess { msg -> onResult(true, msg) }
+                .onFailure { err -> onResult(false, err.message ?: err::class.java.simpleName) }
+        }
+    }
+
+    fun syncWebDavTwoWay(
+        config: WebDavConfig = _webDavConfig.value,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        if (_webDavSyncing.value) return
+        if (!config.isConfigured) {
+            onResult(false, "请先填写 WebDAV 地址、账号与密码")
+            return
+        }
+        scope.launch {
+            _webDavSyncing.value = true
+            val res = runCatching {
+                val localSnap = withContext(Dispatchers.IO) { engine.settings.buildWebDavSyncSnapshot() }
+                val remoteSnap = webDavClient.downloadSnapshot(config).getOrThrow()
+                val merged = if (remoteSnap != null) mergeWebDavSyncSnapshots(localSnap, remoteSnap) else localSnap
+                withContext(Dispatchers.IO) {
+                    engine.settings.applyMergedWebDavSnapshot(merged)
+                }
+                webDavClient.uploadSnapshot(config, merged).getOrThrow()
+                merged
+            }
+            _webDavSyncing.value = false
+            res.onSuccess { merged ->
+                _readHistory.value = engine.settings.loadReadHistory()
+                _pageBookmarks.value = engine.settings.loadPageBookmarks()
+                _quickSearchBookmarks.value = engine.settings.loadQuickSearchBookmarks()
+                _uiPrefs.value = engine.settings.loadUiPrefs()
+                onResult(
+                    true,
+                    "双向同步成功（${merged.readHistory.size} 历史 · ${merged.quickSearchBookmarks.size} 搜索书签 · ${merged.pageBookmarks.size} 单页书签）",
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                onResult(false, "WebDAV 同步失败：${err.message ?: err::class.java.simpleName}")
+            }
+        }
     }
 
     // ---- Cloud Favorites ----
@@ -110,6 +536,8 @@ internal class LibraryAccountDelegate(
         slot: Int? = _favorites.value.selectedSlot,
         keyword: String = _favorites.value.keyword,
         clearExisting: Boolean = false,
+        sortOrder: FavoritesSortOrder = _favorites.value.sortOrder,
+        applySortOrder: Boolean = false,
     ) {
         favoritesJob?.cancel()
         favoritesLoadMoreJob?.cancel()
@@ -119,12 +547,14 @@ internal class LibraryAccountDelegate(
         }
         val cleanKw = keyword.trim()
         val prev = _favorites.value
-        val shouldClear = clearExisting || prev.selectedSlot != slot || prev.keyword != cleanKw
+        val sortChanged = applySortOrder || prev.sortOrder != sortOrder
+        val shouldClear = clearExisting || prev.selectedSlot != slot || prev.keyword != cleanKw || sortChanged
         favoritesJob = scope.launch {
             _favorites.update {
                 it.copy(
                     selectedSlot = slot,
                     keyword = cleanKw,
+                    sortOrder = sortOrder,
                     items = if (shouldClear) emptyList() else it.items,
                     nextCursor = if (shouldClear) null else it.nextCursor,
                     isLoading = true,
@@ -133,7 +563,14 @@ internal class LibraryAccountDelegate(
                     loadMoreError = "",
                 )
             }
-            runCatching { engine.apiClient.fetchFavoritesPage(favcat = slot, keyword = cleanKw, nextCursor = null) }
+            runCatching {
+                engine.apiClient.fetchFavoritesPage(
+                    favcat = slot,
+                    keyword = cleanKw,
+                    nextCursor = null,
+                    sortOrder = if (sortChanged) sortOrder else null,
+                )
+            }
                 .onSuccess { page ->
                     _favorites.update {
                         it.copy(
@@ -151,6 +588,45 @@ internal class LibraryAccountDelegate(
                     }
                 }
         }
+    }
+
+    fun setFavoritesSortOrder(sortOrder: FavoritesSortOrder) {
+        refreshFavorites(
+            slot = _favorites.value.selectedSlot,
+            keyword = _favorites.value.keyword,
+            clearExisting = true,
+            sortOrder = sortOrder,
+            applySortOrder = true,
+        )
+    }
+
+    fun saveQuickSearchBookmark(bookmark: QuickSearchBookmark) {
+        _quickSearchBookmarks.value = engine.settings.addQuickSearchBookmark(bookmark)
+    }
+
+    fun updateQuickSearchBookmark(bookmark: QuickSearchBookmark) {
+        _quickSearchBookmarks.value = engine.settings.updateQuickSearchBookmark(bookmark)
+    }
+
+    fun renameQuickSearchBookmark(id: String, newName: String) {
+        _quickSearchBookmarks.value = engine.settings.renameQuickSearchBookmark(id, newName)
+    }
+
+    fun pinQuickSearchBookmarkToTop(id: String) {
+        _quickSearchBookmarks.value = engine.settings.pinQuickSearchBookmarkToTop(id)
+    }
+
+    fun moveQuickSearchBookmark(id: String, delta: Int) {
+        _quickSearchBookmarks.value = engine.settings.moveQuickSearchBookmark(id, delta)
+    }
+
+    fun removeQuickSearchBookmark(id: String) {
+        _quickSearchBookmarks.value = engine.settings.removeQuickSearchBookmark(id)
+    }
+
+    fun clearQuickSearchBookmarks() {
+        engine.settings.clearQuickSearchBookmarks()
+        _quickSearchBookmarks.value = emptyList()
     }
 
     fun loadMoreFavorites() {
@@ -198,16 +674,148 @@ internal class LibraryAccountDelegate(
     }
 
     fun addBlockedTag(rawTag: String) {
-        val clean = rawTag.trim()
-        if (clean.isBlank()) return
+        val canonical = EhGalleryFilter.canonicalizeForStorage(rawTag, engine.tagTranslator)
+        if (canonical.isBlank()) return
         val cur = _uiPrefs.value
-        if (clean in cur.blockedTags) return
-        updateUiPrefs(cur.copy(blockedTags = cur.blockedTags + clean))
+        if (cur.blockedTags.any { EhGalleryFilter.isSameBlockedEntry(it, canonical) }) return
+        val next = cur.copy(blockedTags = cur.blockedTags + canonical)
+        updateUiPrefs(next)
+        reapplyWatchedFilters(next)
+        onFiltersChanged()
     }
 
     fun removeBlockedTag(tag: String) {
         val cur = _uiPrefs.value
-        updateUiPrefs(cur.copy(blockedTags = cur.blockedTags.filterNot { it == tag }))
+        val nextBlocked = cur.blockedTags.filterNot { EhGalleryFilter.isSameBlockedEntry(it, tag) }
+        if (nextBlocked.size == cur.blockedTags.size) return
+        val next = cur.copy(blockedTags = nextBlocked)
+        updateUiPrefs(next)
+        reapplyWatchedFilters(next)
+        onFiltersChanged()
+    }
+
+    private fun reapplyWatchedFilters(prefs: IgonsoUiPrefs) {
+        val cur = _watched.value
+        if (cur.items.isEmpty()) return
+        val filtered = EhGalleryFilter.filterGalleries(
+            items = cur.items,
+            onlyChinese = prefs.onlyChinese,
+            hideAi = prefs.hideAi,
+            blockedTags = prefs.blockedTags,
+            translator = engine.tagTranslator,
+        )
+        if (filtered.size != cur.items.size) {
+            _watched.update { it.copy(items = filtered, isEmptyResult = filtered.isEmpty() && !it.isLoading) }
+        }
+    }
+
+    /**
+     * Pushes all canonical local blocked tags (plus AI tag if `hideAi` is enabled) to E-Hentai's
+     * official `mytags` cloud list with `hidden = true` and negative weight `-10` so E-Hentai
+     * servers hide matching galleries at the source across Popular / Front / Toplist / Search.
+     */
+    fun syncBlockedTagsToCloudMyTags(
+        onProgress: (String) -> Unit = {},
+        onResult: (Boolean, String) -> Unit,
+    ) {
+        if (!_lab.value.authCookie.isLoggedIn) {
+            onResult(false, "请先登录 E-Hentai 账号后再同步到云端 MyTags")
+            return
+        }
+        val prefs = _uiPrefs.value
+        val targets = EhGalleryFilter.toMyTagNames(
+            blockedTags = prefs.blockedTags,
+            hideAi = prefs.hideAi,
+            translator = engine.tagTranslator,
+        )
+        if (targets.isEmpty()) {
+            onResult(false, "当前没有可同步的标准标签（纯标题关键词仅在本地生效）")
+            return
+        }
+        scope.launch {
+            _myTags.update { it.copy(isSubmitting = true, error = "") }
+            runCatching {
+                onProgress("正在读取云端 MyTags (共 ${targets.size} 项待同步)...")
+                var page = engine.apiClient.fetchMyTags()
+                val existingByName = page.tags.associateBy { it.tagName.trim().lowercase() }.toMutableMap()
+                var added = 0
+                var updated = 0
+                var alreadyHidden = 0
+                var failed = 0
+
+                targets.forEachIndexed { idx, tagName ->
+                    val key = tagName.trim().lowercase()
+                    val existing = existingByName[key]
+                    when {
+                        existing != null && existing.hidden -> {
+                            alreadyHidden++
+                        }
+                        existing != null -> {
+                            onProgress("正在更新云端隐藏 (${idx + 1}/${targets.size})：$tagName")
+                            val ok = runCatching {
+                                engine.apiClient.updateMyTag(
+                                    apiUid = page.apiUid,
+                                    apiKey = page.apiKey,
+                                    tagId = existing.tagId,
+                                    watched = existing.watched,
+                                    hidden = true,
+                                    weight = minOf(existing.weight, -10),
+                                )
+                            }.isSuccess
+                            if (ok) {
+                                updated++
+                                existingByName[key] = existing.copy(hidden = true, weight = minOf(existing.weight, -10))
+                            } else {
+                                failed++
+                            }
+                            delay(250L)
+                        }
+                        else -> {
+                            onProgress("正在添加云端隐藏 (${idx + 1}/${targets.size})：$tagName")
+                            val nextPage = runCatching {
+                                engine.apiClient.addMyTag(
+                                    rawTag = tagName,
+                                    watched = false,
+                                    hidden = true,
+                                    weight = -10,
+                                )
+                            }.getOrNull()
+                            if (nextPage != null) {
+                                page = nextPage
+                                nextPage.tags.forEach { existingByName[it.tagName.trim().lowercase()] = it }
+                                added++
+                            } else {
+                                failed++
+                            }
+                            delay(250L)
+                        }
+                    }
+                }
+                val finalPage = runCatching { engine.apiClient.fetchMyTags() }.getOrDefault(page)
+                _myTags.value = MyTagsUiState(
+                    apiUid = finalPage.apiUid,
+                    apiKey = finalPage.apiKey,
+                    tags = finalPage.tags,
+                    isLoading = false,
+                    isSubmitting = false,
+                    hasLoadedOnce = true,
+                )
+                buildString {
+                    append("云端 MyTags 同步完成：")
+                    append("新增隐藏 $added 个")
+                    if (updated > 0) append("、更新 $updated 个")
+                    if (alreadyHidden > 0) append("、已在云端 $alreadyHidden 个")
+                    if (failed > 0) append("、失败 $failed 个")
+                }
+            }.onSuccess { summary ->
+                onResult(true, summary)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message ?: err::class.java.simpleName
+                _myTags.update { it.copy(isSubmitting = false, error = msg) }
+                onResult(false, "同步失败：$msg")
+            }
+        }
     }
 
     fun addCommentFilterKeyword(keyword: String) {
@@ -262,6 +870,7 @@ internal class LibraryAccountDelegate(
                 engine.autoCropMarginsEnabled = prefs.autoCropMargins
                 _readHistory.value = engine.settings.loadReadHistory()
                 _pageBookmarks.value = engine.settings.loadPageBookmarks()
+                _quickSearchBookmarks.value = engine.settings.loadQuickSearchBookmarks()
                 onReloadSearchHistory()
                 // Use full engine.updateNetworkConfig so multiIpRacer, showkey & pipeline meta also flush!
                 engine.updateNetworkConfig(cfg)
@@ -456,6 +1065,7 @@ internal class LibraryAccountDelegate(
         if (changed) {
             onClearDetailCache()
             onRefreshBrowse(true)
+            if (_watched.value.hasLoadedOnce) refreshWatched(clearExisting = true)
         }
     }
 
@@ -464,14 +1074,16 @@ internal class LibraryAccountDelegate(
     fun fetchAccountHathPolicy() {
         if (!_lab.value.authCookie.isLoggedIn) return
         scope.launch {
-            _lab.update { it.copy(isUpdatingHathPolicy = true, hathPolicyMessage = "正在读取 E 站账号 H@H 策略...") }
-            runCatching { engine.apiClient.fetchAccountHathPolicy() }
-                .onSuccess { policy ->
+            _lab.update { it.copy(isUpdatingHathPolicy = true, hathPolicyMessage = "正在读取 E 站账号 H@H 与画质策略...") }
+            runCatching { engine.apiClient.fetchAccountImageConfig() }
+                .onSuccess { cfg ->
                     _lab.update {
                         it.copy(
-                            accountHathPolicy = policy,
+                            accountHathPolicy = cfg.hathPolicy,
+                            accountResampleSize = cfg.resampleSize,
                             isUpdatingHathPolicy = false,
-                            hathPolicyMessage = "当前账号官方策略：${policy.displayName}",
+                            hathPolicyMessage = "当前账号官方策略：${cfg.hathPolicy.displayName}",
+                            resampleSizeMessage = "当前官方重采样：${cfg.resampleSize.displayName}",
                         )
                     }
                 }
@@ -480,6 +1092,37 @@ internal class LibraryAccountDelegate(
                         it.copy(
                             isUpdatingHathPolicy = false,
                             hathPolicyMessage = "读取策略失败：${err.message ?: err::class.java.simpleName}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun updateAccountResampleSize(size: EhImageResampleSize) {
+        if (!_lab.value.authCookie.isLoggedIn) {
+            _lab.update { it.copy(resampleSizeMessage = "请先登录 E-Hentai 账号后再修改官方重采样分辨率") }
+            return
+        }
+        scope.launch {
+            _lab.update { it.copy(isUpdatingResampleSize = true, resampleSizeMessage = "正在同步「${size.displayName}」到 E 站账号...") }
+            runCatching { engine.apiClient.updateAccountResampleSize(size) }
+                .onSuccess { applied ->
+                    engine.readerPipeline.clearDiskCache()
+                    onClearReaderLoadedPages()
+                    _lab.update {
+                        it.copy(
+                            accountResampleSize = applied,
+                            isUpdatingResampleSize = false,
+                            resampleSizeMessage = "已生效！E 站官方重采样已切换为「${applied.displayName}」",
+                            statusBanner = "E 站官方重采样分辨率已切换为：${applied.displayName}",
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _lab.update {
+                        it.copy(
+                            isUpdatingResampleSize = false,
+                            resampleSizeMessage = "切换失败：${err.message ?: err::class.java.simpleName}",
                         )
                     }
                 }
@@ -662,6 +1305,8 @@ internal class LibraryAccountDelegate(
             applyNetworkConfig(_lab.value.config.copy(site = EhSite.E_HENTAI))
         }
         _favorites.value = FavoritesUiState()
+        _watched.value = WatchedUiState()
+        _myTags.value = MyTagsUiState()
         _lab.update {
             it.copy(
                 authCookie = EhAuthCookie(),

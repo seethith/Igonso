@@ -56,6 +56,30 @@ android {
         }
     }
 
+    val releaseStoreFilePath = System.getenv("IGONSO_RELEASE_STORE_FILE").orEmpty().trim()
+    val releaseStorePassword = System.getenv("IGONSO_RELEASE_STORE_PASSWORD").orEmpty()
+    val releaseKeyAlias = System.getenv("IGONSO_RELEASE_KEY_ALIAS").orEmpty().trim()
+    val releaseKeyPassword = System.getenv("IGONSO_RELEASE_KEY_PASSWORD").orEmpty()
+    val hasReleaseSigning = releaseStoreFilePath.isNotEmpty() &&
+        file(releaseStoreFilePath).isFile &&
+        releaseStorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStoreFilePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -64,6 +88,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

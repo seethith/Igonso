@@ -15,9 +15,11 @@ import java.util.concurrent.atomic.AtomicReference
 class EhVisibleRequestTracker {
     private val count = AtomicInteger()
     val hasVisibleRequest: Boolean get() = count.get() > 0
-    fun retain() { count.incrementAndGet() }
-    fun release() { count.decrementAndGet() }
+    fun retain(): Int = count.incrementAndGet()
+    fun release(): Int = count.decrementAndGet()
 }
+
+typealias EhProgressListener = (bytesRead: Long, contentLength: Long, elapsedMs: Long) -> Unit
 
 class EhLoadHandle internal constructor(
     private val priorityRef: AtomicReference<EhRequestPriority>,
@@ -25,6 +27,7 @@ class EhLoadHandle internal constructor(
     private val visibleTracker: EhVisibleRequestTracker,
     private val statusListeners: CopyOnWriteArrayList<(String) -> Unit>,
     private val lastStatusRef: AtomicReference<String>,
+    private val progressListeners: CopyOnWriteArrayList<EhProgressListener>,
     val promotedToVisible: CompletableDeferred<Unit>,
 ) {
     val priority: EhRequestPriority get() = priorityRef.get()
@@ -37,6 +40,13 @@ class EhLoadHandle internal constructor(
         lastStatusRef.set(text)
         statusListeners.forEach { listener ->
             runCatching { listener(text) }
+        }
+    }
+
+    fun emitProgress(bytesRead: Long, contentLength: Long, elapsedMs: Long) {
+        if (progressListeners.isEmpty()) return
+        progressListeners.forEach { listener ->
+            runCatching { listener(bytesRead, contentLength, elapsedMs) }
         }
     }
 }
@@ -54,6 +64,7 @@ class EhInFlightRegistry<K : Any, V>(
     private val cancellationGraceMs: Long = 350L,
     private val visibleTracker: EhVisibleRequestTracker = EhVisibleRequestTracker(),
     private val onPromotedToVisible: () -> Unit = {},
+    private val onVisibleIdle: () -> Unit = {},
 ) {
     private class Entry<V>(
         val deferred: Deferred<V>,
@@ -63,6 +74,7 @@ class EhInFlightRegistry<K : Any, V>(
         val protectedConsumers: AtomicInteger,
         val statusListeners: CopyOnWriteArrayList<(String) -> Unit>,
         val lastStatusRef: AtomicReference<String>,
+        val progressListeners: CopyOnWriteArrayList<EhProgressListener>,
         val promotedToVisible: CompletableDeferred<Unit>,
     )
 
@@ -72,6 +84,7 @@ class EhInFlightRegistry<K : Any, V>(
         key: K,
         priority: EhRequestPriority,
         onStatus: ((String) -> Unit)? = null,
+        onProgress: EhProgressListener? = null,
         protectedFromPrefetchCancel: Boolean = false,
         bypassExisting: Boolean = false,
         loader: suspend (EhLoadHandle) -> V,
@@ -103,11 +116,17 @@ class EhInFlightRegistry<K : Any, V>(
                     runCatching { onStatus(cachedStatus) }
                 }
             }
+            if (onProgress != null) {
+                selected.progressListeners.add(onProgress)
+            }
             selected.deferred.start()
             selected.deferred.await()
         } finally {
             if (onStatus != null) {
                 selected.statusListeners.remove(onStatus)
+            }
+            if (onProgress != null) {
+                selected.progressListeners.remove(onProgress)
             }
             release(key, selected, priority, protectedFromPrefetchCancel)
         }
@@ -144,6 +163,7 @@ class EhInFlightRegistry<K : Any, V>(
         val prefetchConsumers = AtomicInteger()
         val statusListeners = CopyOnWriteArrayList<(String) -> Unit>()
         val lastStatusRef = AtomicReference("")
+        val progressListeners = CopyOnWriteArrayList<EhProgressListener>()
         val promotedToVisible = CompletableDeferred<Unit>()
         val handle = EhLoadHandle(
             priorityRef = priorityRef,
@@ -151,6 +171,7 @@ class EhInFlightRegistry<K : Any, V>(
             visibleTracker = visibleTracker,
             statusListeners = statusListeners,
             lastStatusRef = lastStatusRef,
+            progressListeners = progressListeners,
             promotedToVisible = promotedToVisible,
         )
         val deferred = scope.async(start = CoroutineStart.LAZY) { loader(handle) }
@@ -162,6 +183,7 @@ class EhInFlightRegistry<K : Any, V>(
             protectedConsumers = AtomicInteger(),
             statusListeners = statusListeners,
             lastStatusRef = lastStatusRef,
+            progressListeners = progressListeners,
             promotedToVisible = promotedToVisible,
         )
         // Evict completed/failed entries immediately so a new VISIBLE caller never joins a stale failure
@@ -196,11 +218,14 @@ class EhInFlightRegistry<K : Any, V>(
         protectedFromPrefetchCancel: Boolean,
     ) {
         var shouldScheduleGraceCancel = false
+        var visibleBecameIdle = false
         entries.compute(key) { _, current ->
             if (protectedFromPrefetchCancel) entry.protectedConsumers.decrementAndGet()
             if (priority == EhRequestPriority.VISIBLE) {
                 val remaining = entry.visibleConsumers.decrementAndGet()
-                visibleTracker.release()
+                if (visibleTracker.release() <= 0) {
+                    visibleBecameIdle = true
+                }
                 if (remaining <= 0) {
                     entry.priorityRef.set(EhRequestPriority.PREFETCH)
                 }
@@ -219,6 +244,9 @@ class EhInFlightRegistry<K : Any, V>(
                 if (noConsumers) shouldScheduleGraceCancel = true
                 current
             }
+        }
+        if (visibleBecameIdle) {
+            runCatching { onVisibleIdle() }
         }
 
         if (shouldScheduleGraceCancel) {

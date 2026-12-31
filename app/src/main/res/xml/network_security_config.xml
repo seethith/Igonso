@@ -1,15 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Deny arbitrary cleartext HTTP across control plane, login, and WebView -->
-    <base-config cleartextTrafficPermitted="false">
+    <!--
+        Android network_security_config does not support RFC 1918 CIDR blocks (e.g. 192.168.0.0/16),
+        which broke LAN NAS/Alist HTTP WebDAV sync. Cleartext HTTP is therefore strictly gated in
+        application code:
+        - EhDualChannelTransport: HTTPS only, except localhost / 127.0.0.1 / *.hath.network
+        - WebLoginScreen: HTTPS allowlist only
+        - IgonsoWebDavClient: HTTPS for public hosts; HTTP ONLY for RFC 1918 / loopback / .local / .lan
+    -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-    <!-- Allow cleartext ONLY for localhost mock/proxy testing and legacy port-80 H@H image nodes -->
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="true">hath.network</domain>
-    </domain-config>
 </network-security-config>

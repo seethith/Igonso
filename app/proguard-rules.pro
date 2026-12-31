@@ -7,10 +7,13 @@
 -keep class com.igonso.eh.protocol.*Exception { *; }
 -keep class com.igonso.app.data.ReadHistoryEntry { *; }
 -keep class com.igonso.app.data.PageBookmark { *; }
+-keep class com.igonso.app.data.QuickSearchBookmark { *; }
 -keep class com.igonso.app.data.BrowseSnapshotCache { *; }
 -keep class com.igonso.app.data.IgonsoUiPrefs { *; }
 -keep class com.igonso.app.data.DownloadGalleryTask { *; }
 -keep class com.igonso.app.data.DownloadStatus { *; }
+-keep class com.igonso.app.data.WebDavConfig** { *; }
+-keep class com.igonso.app.data.WebDavSyncSnapshot** { *; }
 -keep class com.igonso.app.data.store.** { *; }
 -keep class com.igonso.app.SavedRouteDto** { *; }
 

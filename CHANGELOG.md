@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.0.0 (2026-12-31)
+
+首个正式稳定版（Android 11+，100 项纯 JVM 与 Android 单元测试全绿，R8 精简签名发布）。
+
+### 核心网络、协议与免代理直连优化
+- **A/B 双通道与无 SNI 直连完善**：`hathClient` 与 `EhMultiIpRacer` 全链路接入无 SNI 直连（支持官方 3 段 `*.hath.network` 与 `EhHathPolicy.DISABLED` 官方源站）及严格 CA / RFC 6125 SAN 校验；全量明文拦截器升级为 OkHttp `addNetworkInterceptor` 并禁止控制面与 WebDAV 的 HTTPS→HTTP 降级重定向；`EhCookieJar` 强约束仅 HTTPS 注入登录凭据（豁免本地回环测试）。
+- **官方 `uconfig.php` 一键免代理加速**：支持在网络实验室与阅读器卡顿轻提示中一键原子提交（单次 GET+POST）切换官方「仅 443 端口（`DEFAULT_PORT_ONLY`）+ 1280px / 980px 重采样分辨率」，0 GP 消耗、单页随时支持长按查看原图。
+- **三段式阅读管线与 Body-Stall 深度打磨**：
+  - 修复 `DIRECT_DOH` 下前台加载误杀已收到 HTTP 200 正文流式预取的问题，并在前台空闲后自动恢复被挂起的预取；
+  - 修正 `PREFETCH -> VISIBLE` 延迟竞速计时起点（拿到 permit 发起请求后计时），杜绝 0ms 误抢跑双倍烧配额；
+  - 升级 Body-Stall 为「2.5s 零字节僵尸快切 + 1.2s 滑动窗口瞬时速率 + `ETA ≤ 6.5s` 剩余时间保护 + 443/野端口差异化超时」；
+  - 新增倒翻方向感知预取、200ms 快速连翻防抖、部分离线画廊预取跳过网络直接复用本地已下载页、活跃解码文件磁盘缓存淘汰保护，以及内存访问时间戳 LRU（彻底根治 60s `setLastModified` 击穿全部三级 RAM 缓存）。
+- **防封 IP 与 DNS 并发加固**：消除 `resolvePageSource` 失败时的重复 `showpage` 放大并直接透传限流异常；`fetchGDataBatch` 增加全局 4s 限速锁并在收到封禁/限速 `error` 时立刻中止；`probeExHentaiAccess` 不再把短暂 `5xx/429` 误判为 Sad Panda 清空有效 `igneous`；`EhDohDns` H@H 150ms 系统 DNS / DoH 竞速并入单飞去重锁并改用有界线程池、拆分 `preferIpv6` 独立 `AAAA` 池消除死锁；`EhDohProber` 探针彻底关闭临时 DNS 池杜绝线程泄漏。
+
+### 内容过滤、双语标签与云端 MyTags
+- **统一中英双语过滤引擎（`EhGalleryFilter`）**：彻底修复带空格多词屏蔽词（如 `male:"males only$"`）引号清洗失效导致热门页漏网的问题；全入口统一本地二次兜底（热门 / 最新 / 总榜 / 订阅 / 翻页 / 冷启动快照 / 二级列表）并支持详情页屏蔽即时剔除；总榜 `TOPLIST` 无标签条目按需调用免费官方 `gdata` 批量补全标签再精准过滤（0 Image Limits 消耗）。
+- **6 万词库 O(1) 倒排索引 + 云端同步**：`EhTagTranslator` 构建 O(1) 中文/英文倒排表，详情页预编译屏蔽规则消灭主线程卡顿；设置页新增后台双语标签联想与「一键同步屏蔽词到 E 站云端 MyTags（服务端隐藏）」双保险。
+
+### 阅读器体验、离线同步与隐私安全
+- **阅读器交互与渲染完善**：解决阅读器跳转二级页返回后永久卡死在恢复页的问题；条漫接入 `showpage` 精确宽高比与雪碧图宽高比双重占位兜底消除 `420dp` 跳动；修复条漫缩放触顶/触底可达性与横向惯性、双页末页结束卡片、条漫长按按坐标精确命中页码、白边裁剪 HD 局部瓦片坐标与取消旧任务覆写新加载状态等竞态问题；实时展示单页下载进度条与 KB/s 速率。
+- **WebDAV / SAF / 后台下载 / 隐私锁加固**：支持局域网 NAS / Alist WebDAV 双向同步（Keystore 加密配置 + 不可变快照落盘防并发崩溃）；SAF 恢复自动识别 `_${gid}` 防整库重复导入；后台下载服务退出先取消监听杜绝幽灵常驻通知；`MainActivity.onNewIntent` 先执行超时上锁判定堵死后台外部深链/分享绕过；支持系统分享以图搜本与 4 套图标伪装；正式接入环境变量驱动的 Release V1/V2/V3 签名与 GitHub Actions 自动发版流水线。
+
 ## v0.5.2 (2026-12-29)
 
 - **条漫解码池并发安全根治**：新增纯 JVM 可测的引用计数 LRU 池 `RefCountedLruPool`，`BitmapRegionDecoder` 在驱逐与 `onTrimMemory()` 时若仍有线程在解码则自动延迟至 `lease.close()` 后安全 `recycle()`，彻底消除条漫切片偶发白块与原生层隐患。

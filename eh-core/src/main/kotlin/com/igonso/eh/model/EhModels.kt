@@ -23,6 +23,25 @@ enum class EhHathPolicy(val displayName: String, val description: String) {
     ),
 }
 
+/**
+ * Official E-Hentai `uconfig.php` Image Size (`xr`) resampling setting (free, zero GP cost,
+ * reduces image payload by ~50% at 1280px for smooth zero-proxy reading while keeping full-res
+ * origin available via explicit long-press "加载原图").
+ */
+enum class EhImageResampleSize(val shortLabel: String, val displayName: String, val uconfigValue: String) {
+    AUTO("自动", "Auto (自动)", "a"),
+    PX_780("780px", "780px (极速省流)", "780"),
+    PX_980("980px", "980px (弱网轻快)", "980"),
+    PX_1280("1280px 推荐", "1280px (免代理推荐)", "1280"),
+    PX_1600("1600px", "1600px (高清)", "1600"),
+    PX_2400("2400px", "2400px (超清)", "2400"),
+}
+
+data class EhAccountImageConfig(
+    val hathPolicy: EhHathPolicy,
+    val resampleSize: EhImageResampleSize,
+)
+
 enum class EhCategory(val bit: Int, val label: String, val zhLabel: String, val colorHex: Long) {
     MISC(1, "Misc", "杂项", 0xFF9E9E9E),
     DOUJINSHI(2, "Doujinshi", "同人志", 0xFFE53935),
@@ -264,6 +283,11 @@ data class FavoriteFolder(
     }
 }
 
+enum class FavoritesSortOrder(val inlineSet: String, val label: String) {
+    BY_FAVORITED("fs_f", "按收藏时间"),
+    BY_PUBLISHED("fs_p", "按发布时间"),
+}
+
 data class FavoritesPage(
     val folders: List<FavoriteFolder>,
     val items: List<GallerySummary>,
@@ -353,6 +377,10 @@ data class SearchQuery(
     val showExpunged: Boolean = false,
     val excludedTags: List<String> = emptyList(),
     val nextCursor: String? = null,
+    /** E-Hentai native date/relative jump (`1d`, `3d`, `1w`, `2w`, `1m`, `6m`, `1y`, or `YYYY-MM-DD`). */
+    val jump: String? = null,
+    /** E-Hentai native range percentage jump (`0..100`). */
+    val range: Int? = null,
 )
 
 data class HathNodeStats(
@@ -376,4 +404,43 @@ data class ControlPlaneProbeResult(
     val ipBanned: Boolean = false,
     val galleryCountParsed: Int = 0,
     val error: String = "",
+)
+
+/** Official E-Hentai non-gallery community leaderboards on `toplist.php`. */
+enum class CommunityToplistCategory(val label: String, val headerKeyword: String) {
+    UPLOADER("上传", "Uploader"),
+    TAGGING("标签", "Tagging"),
+    HATH("H@H", "Hentai@Home"),
+    EHTRACKER("追踪", "EHTracker"),
+    CLEANUP("整理", "Cleanup"),
+    RATING("审核", "Rating"),
+}
+
+data class CommunityToplistEntry(
+    val rank: Int,
+    val name: String,
+    val detail: String = "",
+    val uploaderQuery: String? = null,
+)
+
+data class CommunityToplistOverview(
+    val boards: Map<CommunityToplistCategory, Map<ToplistPeriod, List<CommunityToplistEntry>>> = emptyMap(),
+) {
+    fun entriesFor(category: CommunityToplistCategory, period: ToplistPeriod): List<CommunityToplistEntry> =
+        boards[category]?.get(period).orEmpty()
+}
+
+/** Official E-Hentai `mytags` cloud subscription / hide rule. */
+data class EhMyTagEntry(
+    val tagId: Long,
+    val tagName: String, // e.g. "parody:goddess of victory nikke"
+    val watched: Boolean = false,
+    val hidden: Boolean = false,
+    val weight: Int = 10,
+)
+
+data class EhMyTagsPage(
+    val apiUid: Long = 0L,
+    val apiKey: String = "",
+    val tags: List<EhMyTagEntry> = emptyList(),
 )

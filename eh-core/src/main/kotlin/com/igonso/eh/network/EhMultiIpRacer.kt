@@ -43,7 +43,7 @@ import kotlin.math.abs
 class EhMultiIpRacer(
     private val transport: EhDualChannelTransport,
     private val coverHedgeDelayMs: Long = 550L,
-    private val controlHedgeDelayMs: Long = 1_800L,
+    private val controlHedgeDelayMs: Long = 2_800L,
 ) {
     private val pinnedClients = ConcurrentHashMap<String, OkHttpClient>()
     // Shared OkHttp Dispatcher across ALL pinned IP & sprite clients (eliminates 8–10 duplicate thread pools!)
@@ -219,6 +219,7 @@ class EhMultiIpRacer(
                 // Separate pool per slot guarantees Hedge #2 opens a brand-new TCP flow!
                 .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
                 .dns(transport.dohDns)
+                .addNetworkInterceptor(EhDualChannelTransport.cleartextGuardInterceptor)
                 .proxy(Proxy.NO_PROXY)
                 .eventListenerFactory(
                     transport.diagnostics.createEventListenerFactory(
@@ -404,6 +405,7 @@ class EhMultiIpRacer(
                 .apply {
                     if (!isCover) cookieJar(transport.cookieJar)
                 }
+                .addNetworkInterceptor(EhDualChannelTransport.cleartextGuardInterceptor)
                 // Only pin IP for hosts that own this IP; delegate cross-host 301/302 redirects to normal DoH DNS!
                 .dns(Dns { lookupHost ->
                     val ipsForLookup = EhBuiltinHosts.ipsFor(lookupHost)
@@ -436,6 +438,7 @@ class EhMultiIpRacer(
                 .callTimeout(if (isCover) 8_000L else 14_000L, TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(false)
                 .followRedirects(true)
+                .followSslRedirects(false)
 
             if (cfg.sniBypassEnabled) {
                 builder.sslSocketFactory(directSslFactory, trustManager)

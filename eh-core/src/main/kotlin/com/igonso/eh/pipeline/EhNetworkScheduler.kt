@@ -32,6 +32,7 @@ class EhNetworkScheduler(
     totalConcurrency: Int = 6,
     initialBackgroundConcurrency: Int = 2,
     rescueConcurrency: Int = 2,
+    private val yieldBackgroundOnVisibleProvider: () -> Boolean = { false },
 ) {
     private val totalLimiter = EhDynamicLimiter(totalConcurrency.coerceAtLeast(1))
     // Dedicated permit pool for delayed hedged rescue so stalled primaries can NEVER deadlock their own rescue!
@@ -59,7 +60,8 @@ class EhNetworkScheduler(
     }
 
     fun shouldYieldBackground(hasVisibleRequest: Boolean): Boolean =
-        waitingForeground.get() > 0 || (backgroundLimiter == null && hasVisibleRequest)
+        waitingForeground.get() > 0 ||
+            (hasVisibleRequest && (backgroundLimiter == null || yieldBackgroundOnVisibleProvider()))
 
     suspend fun acquire(
         isVisible: () -> Boolean,

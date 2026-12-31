@@ -1,48 +1,56 @@
 package com.igonso.app.ui.screens
 
 import android.app.Activity
-import android.content.Context
 import android.content.pm.ActivityInfo
-import android.os.BatteryManager
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ManageSearch
+import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,48 +61,86 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.igonso.app.LocalRequestNotificationPermission
 import com.igonso.app.LocalSuppressAutoLock
+import com.igonso.app.data.DownloadStatus
+import com.igonso.app.ui.components.HitonseeBottomSheet
+import com.igonso.app.ui.components.HitonseeTagChip
 import com.igonso.app.ui.screens.reader.DoublePageSpreadCanvas
+import com.igonso.app.ui.screens.reader.PageHalfSlice
 import com.igonso.app.ui.screens.reader.PagerPageCanvas
 import com.igonso.app.ui.screens.reader.ReaderBottomScrubberHud
 import com.igonso.app.ui.screens.reader.ReaderCornerMiniHud
-import com.igonso.app.ui.screens.reader.ReaderJumpToPageDialog
+import com.igonso.app.ui.screens.reader.ReaderFavoriteFolderSheet
 import com.igonso.app.ui.screens.reader.ReaderPageContextSheet
 import com.igonso.app.ui.screens.reader.ReaderSettingsSheet
+import com.igonso.app.ui.screens.reader.ReaderThumbnailGridSheet
 import com.igonso.app.ui.screens.reader.ReaderTopGlassHud
 import com.igonso.app.ui.screens.reader.ReaderUnfavoriteDialog
 import com.igonso.app.ui.screens.reader.TallPageSpec
 import com.igonso.app.ui.screens.reader.TallWebtoonSingleStripItem
 import com.igonso.app.ui.screens.reader.WebtoonPageItem
 import com.igonso.app.ui.screens.reader.WebtoonRow
+import com.igonso.app.ui.screens.reader.buildSplitSinglePageSlices
+import com.igonso.app.ui.screens.reader.readerGestures
+import com.igonso.app.ui.screens.reader.rememberReaderZoomState
+import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
 import com.igonso.app.ui.viewmodel.ReaderMode
 import com.igonso.app.ui.viewmodel.ReaderPageState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val CLICK_PAGE_TURN_ANIMATION_MS = 60
+
+/** 1:1 Hitonsee ease-out-cubic curve for Webtoon tap-to-turn page transitions. */
+private val ReaderTapTurnSpec: AnimationSpec<Float> = tween(
+    durationMillis = 280,
+    easing = CubicBezierEasing(0.215f, 0.61f, 0.355f, 1f),
+)
+
+private fun LazyListState.offsetOfVisibleIndex(targetIdx: Int): Float? =
+    layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIdx }?.offset?.toFloat()
+
+private suspend fun LazyListState.alignToIndexTop(targetIdx: Int) {
+    val offset = offsetOfVisibleIndex(targetIdx) ?: return
+    if (offset != 0f) scrollBy(offset)
+}
+
+private suspend fun LazyListState.slideToIndexTop(targetIdx: Int, spec: AnimationSpec<Float>) {
+    if (targetIdx == firstVisibleItemIndex) {
+        alignToIndexTop(targetIdx)
+        return
+    }
+    val delta = offsetOfVisibleIndex(targetIdx)
+    if (delta != null && delta != 0f) {
+        animateScrollBy(delta, spec)
+        alignToIndexTop(targetIdx)
+        return
+    }
+    if (delta == 0f) {
+        alignToIndexTop(targetIdx)
+        return
+    }
+    animateScrollToItem(targetIdx)
+    alignToIndexTop(targetIdx)
+}
 
 /** Builds deterministic double-page spreads, honoring optional solo cover page 1 & wide 2-page illustrations. */
 internal fun buildDoublePageSpreads(
@@ -125,60 +171,97 @@ internal fun buildDoublePageSpreads(
 }
 
 /**
- * Flagship Immersive OLED Reader coordinator (modularized under `ui/screens/reader/`):
- * - True Edge-to-Edge Immersive Fullscreen (system bars + cutout safe areas + live scrubber preview bubble)
- * - 5 Reading Modes: 页漫 (LTR) / 日漫 (RTL) / 双页对开 (LTR & RTL with smart wide-spread & cover offset) / 条漫
- * - Explicit Full-Res Original Image loader, Per-Gallery Mode Memory, Auto-Crop Scanner White Margins,
- *   Long-Press Page Context Sheet, Hands-Free Auto-Scroll, Independent Brightness, Background Theme & OLED Dimming
+ * 1:1 Hitonsee Immersive OLED Reader adapted for E-Hentai/ExHentai:
+ * - Unified physics `ReaderZoomState` (rubber-band pinch, VelocityTracker inertial fling, spring double-tap)
+ * - 1:1 Hitonsee `ReaderMiniStatusOverlay` (event-driven clock/battery, auto dark text on pure white, zero bottom bar)
+ * - 1:1 Hitonsee `ReaderTopBar` (feathered pure black, Favorite click + long-press 10-folder picker, Download)
+ * - 1:1 Hitonsee `ToolsBar` (finger-tracking tilted 6dp bubble, live-scrub progress bar, Reset Zoom, 3 naked icons)
+ * - 1:1 Hitonsee single-page `ReaderSettingsSheet` (unified brightness/night-dim -75..100, 3 bg swatches, page gap, width %, prefetch)
+ * - Preserves E-Hentai superpowers: 5 modes (incl. Double Page), Thumbnail Grid TOC, Long-Press Single-Page Menu (原图/nl/搜图/书签/保存/分享), Tall Webtoon Tiling
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ReaderScreen(
     controller: IgonsoController,
     volumeKeyEvents: SharedFlow<Int>,
     onBack: () -> Unit,
     onOpenLogin: () -> Unit = {},
-    onReverseImageSearchDone: () -> Unit = {},
+    onReverseImageSearchSession: (String) -> Unit = {},
+    onOpenSimilarSearch: (String) -> Unit = {},
+    onOpenVersionGallery: (Long, String) -> Unit = { _, _ -> },
 ) {
     val state by controller.reader.collectAsState()
+    val detailState by controller.detail.collectAsState()
     val labState by controller.lab.collectAsState()
+    val favState by controller.favorites.collectAsState()
     val uiPrefs by controller.uiPrefs.collectAsState()
     val pageBookmarks by controller.pageBookmarks.collectAsState()
+    val downloadTasks by controller.downloadTasks.collectAsState()
     val isLoggedIn = labState.authCookie.isLoggedIn
     val uiScope = rememberCoroutineScope()
     val context = LocalContext.current
+    val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val suppressAutoLock = LocalSuppressAutoLock.current
+    val requestNotifPermission = LocalRequestNotificationPermission.current
     val totalPages = state.totalPages.coerceAtLeast(1)
+    val matchedDetail = detailState.detail?.takeIf { it.gid == state.gid }
+
+    val zoomState = rememberReaderZoomState()
 
     var showSettingsSheet by remember { mutableStateOf(false) }
-    var showJumpDialog by remember { mutableStateOf(false) }
+    var showThumbnailsSheet by remember { mutableStateOf(false) }
+    var showFavoriteFolderSheet by remember { mutableStateOf(false) }
     var showUnfavoriteConfirm by remember { mutableStateOf(false) }
-    var scrubbingPage by remember { mutableStateOf<Int?>(null) }
+    var showEndSheet by remember { mutableStateOf(false) }
     var longPressedPage by remember { mutableStateOf<Int?>(null) }
-    var autoScrollActive by remember { mutableStateOf(false) }
+    var autoReadActive by remember { mutableStateOf(false) }
+    var showAutoReadBar by remember { mutableStateOf(false) }
+    var isProgrammaticJump by remember { mutableStateOf(false) }
 
-    val currentPageBookmarked = remember(pageBookmarks, state.gid, state.currentPage) {
-        pageBookmarks.any { it.gid == state.gid && it.pageIndex == state.currentPage }
+    val hasModalOpen = showSettingsSheet || showThumbnailsSheet || showFavoriteFolderSheet ||
+        showUnfavoriteConfirm || showEndSheet || longPressedPage != null
+
+    val isDownloaded = remember(downloadTasks, state.gid) {
+        downloadTasks.any { it.gid == state.gid && it.status == DownloadStatus.COMPLETED }
+    }
+    val galleryBookmarks = remember(pageBookmarks, state.gid) {
+        pageBookmarks.filter { it.gid == state.gid }.sortedBy { it.pageIndex }
     }
     val readerBackgroundColor = remember(uiPrefs.readerBgMode) {
         when (uiPrefs.readerBgMode) {
-            "DARK_GRAY" -> Color(0xFF141418)
+            "DARK_GRAY" -> Color(0xFF1C1E24)
+            "WHITE" -> Color(0xFFF7F7F7)
             "SEPIA_DARK" -> Color(0xFF16130E)
             else -> Color.Black
         }
     }
+    val isLightBackground = uiPrefs.readerBgMode == "WHITE"
+    val nightDimAlpha = if (uiPrefs.readerCustomBrightnessEnabled && uiPrefs.readerBrightnessLevel < 0) {
+        (-uiPrefs.readerBrightnessLevel / 100f).coerceIn(0f, 0.75f)
+    } else 0f
 
-    // Immediately release strong Bitmap references & cancel in-flight jobs upon exiting Reader
-    DisposableEffect(Unit) {
-        onDispose { controller.onReaderExited() }
+    // Reset zoom cleanly when switching reading mode
+    LaunchedEffect(state.mode) {
+        zoomState.reset()
     }
 
-    // Independent Reader Brightness (-1f = follow system)
-    DisposableEffect(uiPrefs.readerBrightness) {
+    // Note: controller.onReaderExited() is invoked by MainActivity when IgonsoRoute.Reader is
+    // actually popped from backStack (NOT here in onDispose), so pushing AccountLogin / Search /
+    // Detail on top of Reader preserves the active reading session when returning back!
+
+    // 1:1 Hitonsee Unified Brightness (-75..100: <=0 uses minimum hardware brightness + night dim overlay)
+    DisposableEffect(uiPrefs.readerCustomBrightnessEnabled, uiPrefs.readerBrightnessLevel) {
         val window = (context as? Activity)?.window
         if (window != null) {
             val lp = window.attributes
-            lp.screenBrightness = uiPrefs.readerBrightness
+            lp.screenBrightness = if (!uiPrefs.readerCustomBrightnessEnabled) {
+                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            } else if (uiPrefs.readerBrightnessLevel <= 0) {
+                0.01f
+            } else {
+                (uiPrefs.readerBrightnessLevel / 100f).coerceIn(0.01f, 1f)
+            }
             window.attributes = lp
         }
         onDispose {
@@ -190,10 +273,13 @@ fun ReaderScreen(
         }
     }
 
-    // Pause hands-free auto-scroll cleanly when opening HUD or settings
-    LaunchedEffect(state.showHud, showSettingsSheet, longPressedPage) {
-        if (state.showHud || showSettingsSheet || longPressedPage != null) {
-            autoScrollActive = false
+    // Pause hands-free auto-read cleanly when opening HUD or modals
+    LaunchedEffect(state.showHud, hasModalOpen) {
+        if (state.showHud || hasModalOpen) {
+            autoReadActive = false
+        }
+        if (!state.showHud) {
+            showAutoReadBar = false
         }
     }
 
@@ -242,20 +328,6 @@ fun ReaderScreen(
         }
     }
 
-    // Live clock + battery percentage for corner mini-HUD
-    var clockAndBattery by remember { mutableStateOf("") }
-    LaunchedEffect(uiPrefs.showCornerHud) {
-        if (!uiPrefs.showCornerHud) return@LaunchedEffect
-        val fmt = SimpleDateFormat("HH:mm", Locale.US)
-        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-        while (true) {
-            val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-            val timeStr = fmt.format(Date())
-            clockAndBattery = if (pct in 0..100) "$timeStr · $pct%" else timeStr
-            delay(15_000L)
-        }
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -263,40 +335,78 @@ fun ReaderScreen(
     ) {
         if (state.mode == ReaderMode.PAGER_LTR || state.mode == ReaderMode.PAGER_RTL) {
             val reverseLayout = state.mode == ReaderMode.PAGER_RTL
+            val widePages = remember(state.gid) { mutableStateMapOf<Int, Boolean>() }
+            LaunchedEffect(state.gid, state.pages, uiPrefs.readerSplitWidePages) {
+                if (!uiPrefs.readerSplitWidePages) return@LaunchedEffect
+                state.pages.forEach { (p, ps) ->
+                    val m = ps.media ?: return@forEach
+                    if (m.sourceWidth > 0 && m.sourceHeight > 0 && m.sourceWidth > m.sourceHeight * 1.15f) {
+                        if (widePages[p] != true) widePages[p] = true
+                    }
+                }
+            }
+            val wideSnapshot = if (uiPrefs.readerSplitWidePages) widePages.keys.toSet() else emptySet()
+            val slices = remember(state.gid, totalPages, wideSnapshot, reverseLayout) {
+                buildSplitSinglePageSlices(totalPages, wideSnapshot, reverseLayout)
+            }
+            val initialSliceIdx = remember(state.gid, slices) {
+                slices.indexOfFirst { it.first == state.currentPage }.coerceAtLeast(0)
+            }
             val pagerState = rememberPagerState(
-                initialPage = (state.currentPage - 1).coerceIn(0, totalPages - 1),
-                pageCount = { totalPages },
+                initialPage = initialSliceIdx.coerceIn(0, (slices.size - 1).coerceAtLeast(0)),
+                pageCount = { slices.size.coerceAtLeast(1) },
             )
-            var currentPageZoomed by remember { mutableStateOf(false) }
+            val currentSlices by rememberUpdatedState(slices)
+            var anchoredSlices by remember(state.gid) { mutableStateOf(slices) }
+
+            LaunchedEffect(slices) {
+                val anchorPage = state.currentPage
+                val anchoredIdx = slices.indexOfFirst { it.first == anchorPage }
+                if (anchoredIdx >= 0 && pagerState.currentPage != anchoredIdx) {
+                    pagerState.scrollToPage(anchoredIdx)
+                }
+                anchoredSlices = slices
+            }
 
             LaunchedEffect(pagerState) {
                 snapshotFlow { pagerState.isScrollInProgress }
                     .distinctUntilChanged()
                     .collect { scrolling ->
-                        if (scrolling && state.showHud) controller.setReaderHudVisible(false)
+                        if (scrolling && !isProgrammaticJump && state.showHud) controller.setReaderHudVisible(false)
                     }
             }
 
-            LaunchedEffect(autoScrollActive, uiPrefs.autoScrollSpeed, totalPages) {
-                if (!autoScrollActive) return@LaunchedEffect
-                while (autoScrollActive) {
-                    val delayMs = ((11 - uiPrefs.autoScrollSpeed.coerceIn(1, 10)) * 900L).coerceIn(900L, 9_500L)
-                    delay(delayMs)
-                    if (!autoScrollActive) break
+            // 1:1 Hitonsee Pager Auto-Read interval
+            LaunchedEffect(autoReadActive, uiPrefs.autoScrollSpeed, slices.size, hasModalOpen) {
+                if (!autoReadActive || hasModalOpen) return@LaunchedEffect
+                val speed = uiPrefs.autoScrollSpeed.coerceIn(1, 10)
+                val intervalMs = (8_500L - (speed - 1) * 750L).coerceAtLeast(1_500L)
+                while (autoReadActive) {
+                    delay(intervalMs)
+                    if (!autoReadActive) break
                     val next = pagerState.currentPage + 1
-                    if (next < totalPages) {
+                    if (next < currentSlices.size) {
                         pagerState.animateScrollToPage(next)
                     } else {
-                        autoScrollActive = false
+                        autoReadActive = false
+                        showEndSheet = true
                     }
                 }
             }
 
-            LaunchedEffect(volumeKeyEvents, uiPrefs.volumeKeyPaging, totalPages) {
-                volumeKeyEvents.collect { delta ->
-                    if (!uiPrefs.volumeKeyPaging) return@collect
-                    val target = (pagerState.currentPage + delta).coerceIn(0, totalPages - 1)
+            LaunchedEffect(volumeKeyEvents, uiPrefs.volumeKeyPaging, uiPrefs.volumeKeyInvert, slices.size, hasModalOpen) {
+                volumeKeyEvents.collect { rawDelta ->
+                    if (!uiPrefs.volumeKeyPaging || hasModalOpen) return@collect
+                    autoReadActive = false
+                    val delta = if (uiPrefs.volumeKeyInvert) -rawDelta else rawDelta
+                    val lastIdx = (currentSlices.size - 1).coerceAtLeast(0)
+                    if (delta > 0 && pagerState.currentPage >= lastIdx) {
+                        showEndSheet = true
+                        return@collect
+                    }
+                    val target = (pagerState.currentPage + delta).coerceIn(0, lastIdx)
                     if (target != pagerState.currentPage) {
+                        zoomState.reset()
                         pagerState.animateScrollToPage(target)
                     }
                 }
@@ -305,17 +415,27 @@ fun ReaderScreen(
             LaunchedEffect(state.jumpToPageEvent) {
                 val (targetPage, nonce) = state.jumpToPageEvent ?: return@LaunchedEffect
                 controller.consumeJumpToPageEvent(nonce)
-                val target = (targetPage - 1).coerceIn(0, totalPages - 1)
+                val target = currentSlices.indexOfFirst { it.first == targetPage }.coerceAtLeast(0)
+                zoomState.reset()
                 if (pagerState.currentPage != target) {
-                    pagerState.scrollToPage(target)
+                    isProgrammaticJump = true
+                    try {
+                        pagerState.scrollToPage(target)
+                    } finally {
+                        isProgrammaticJump = false
+                    }
                 }
             }
 
-            LaunchedEffect(pagerState) {
-                snapshotFlow { pagerState.currentPage + 1 }
+            LaunchedEffect(pagerState, state.gid) {
+                snapshotFlow {
+                    if (anchoredSlices !== currentSlices) return@snapshotFlow null
+                    currentSlices.getOrNull(pagerState.currentPage)?.first ?: 1
+                }
                     .distinctUntilChanged()
                     .collect { pageIdx ->
-                        currentPageZoomed = false
+                        if (pageIdx == null) return@collect
+                        zoomState.reset()
                         controller.onReaderPageFocused(pageIdx)
                     }
             }
@@ -324,11 +444,65 @@ fun ReaderScreen(
                 state = pagerState,
                 reverseLayout = reverseLayout,
                 beyondViewportPageCount = 1,
-                userScrollEnabled = !currentPageZoomed,
-                modifier = Modifier.fillMaxSize(),
-            ) { zeroBasedIndex ->
-                val pageIndex = zeroBasedIndex + 1
-                val isFocused = pageIndex == pagerState.currentPage + 1
+                userScrollEnabled = !zoomState.isZoomed,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .readerGestures(
+                        zoomState = zoomState,
+                        onNormalTap = { pos, vpSize ->
+                            if (autoReadActive) {
+                                autoReadActive = false
+                                return@readerGestures
+                            }
+                            if (!uiPrefs.tapToTurn) {
+                                controller.toggleReaderHud()
+                                return@readerGestures
+                            }
+                            val w = vpSize.width.toFloat()
+                            val lastIdx = (currentSlices.size - 1).coerceAtLeast(0)
+                            when {
+                                pos.x < w / 3f -> {
+                                    val delta = if (reverseLayout) 1 else -1
+                                    if (delta > 0 && pagerState.currentPage >= lastIdx) {
+                                        showEndSheet = true
+                                    } else {
+                                        val next = (pagerState.currentPage + delta).coerceIn(0, lastIdx)
+                                        if (next != pagerState.currentPage) {
+                                            uiScope.launch {
+                                                pagerState.animateScrollToPage(next, animationSpec = tween(CLICK_PAGE_TURN_ANIMATION_MS))
+                                            }
+                                        }
+                                    }
+                                }
+                                pos.x > w * 2f / 3f -> {
+                                    val delta = if (reverseLayout) -1 else 1
+                                    if (delta > 0 && pagerState.currentPage >= lastIdx) {
+                                        showEndSheet = true
+                                    } else {
+                                        val next = (pagerState.currentPage + delta).coerceIn(0, lastIdx)
+                                        if (next != pagerState.currentPage) {
+                                            uiScope.launch {
+                                                pagerState.animateScrollToPage(next, animationSpec = tween(CLICK_PAGE_TURN_ANIMATION_MS))
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> controller.toggleReaderHud()
+                            }
+                        },
+                        onZoomedCenterTap = {
+                            autoReadActive = false
+                            controller.toggleReaderHud()
+                        },
+                        onLongPress = { _, _ ->
+                            autoReadActive = false
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            longPressedPage = currentSlices.getOrNull(pagerState.currentPage)?.first ?: state.currentPage
+                        },
+                    ),
+            ) { sliceIdx ->
+                val (pageIndex, halfSlice) = slices.getOrElse(sliceIdx) { 1 to PageHalfSlice.FULL }
+                val isFocused = sliceIdx == pagerState.currentPage
                 val pageState = state.pages[pageIndex] ?: ReaderPageState(pageIndex, isLoading = isFocused)
                 LaunchedEffect(state.gid, pageIndex, isFocused, pageState.hasContent, pageState.isLoading, pageState.error) {
                     if (isFocused && !pageState.hasContent && !pageState.isLoading && pageState.error.isBlank()) {
@@ -340,29 +514,12 @@ fun ReaderScreen(
                     engine = controller.engine,
                     pageState = pageState,
                     isFocused = isFocused,
-                    tapToTurn = uiPrefs.tapToTurn,
                     autoCropMargins = uiPrefs.autoCropMargins,
-                    onPinchStateChanged = { pinching -> if (isFocused) currentPageZoomed = pinching },
-                    onTapLeft = {
-                        autoScrollActive = false
-                        val delta = if (reverseLayout) 1 else -1
-                        val next = (zeroBasedIndex + delta).coerceIn(0, totalPages - 1)
-                        if (next != zeroBasedIndex) uiScope.launch { pagerState.animateScrollToPage(next) }
-                    },
-                    onTapRight = {
-                        autoScrollActive = false
-                        val delta = if (reverseLayout) -1 else 1
-                        val next = (zeroBasedIndex + delta).coerceIn(0, totalPages - 1)
-                        if (next != zeroBasedIndex) uiScope.launch { pagerState.animateScrollToPage(next) }
-                    },
-                    onTapCenter = { controller.toggleReaderHud() },
-                    onLongPress = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        longPressedPage = pageIndex
-                    },
+                    zoomState = zoomState,
                     onRetryNl = { controller.ensureReaderPageLoaded(pageIndex, forceNlReload = true) },
                     isLoggedIn = isLoggedIn,
                     onOpenLogin = onOpenLogin,
+                    halfSlice = halfSlice,
                 )
             }
         } else if (state.mode.isDoublePage) {
@@ -389,7 +546,6 @@ fun ReaderScreen(
             )
             val currentSpreads by rememberUpdatedState(spreads)
             var anchoredSpreads by remember(state.gid) { mutableStateOf(spreads) }
-            var spreadPinching by remember { mutableStateOf(false) }
 
             LaunchedEffect(spreads) {
                 val anchorPage = state.currentPage
@@ -404,30 +560,40 @@ fun ReaderScreen(
                 snapshotFlow { spreadPagerState.isScrollInProgress }
                     .distinctUntilChanged()
                     .collect { scrolling ->
-                        if (scrolling && state.showHud) controller.setReaderHudVisible(false)
+                        if (scrolling && !isProgrammaticJump && state.showHud) controller.setReaderHudVisible(false)
                     }
             }
 
-            LaunchedEffect(autoScrollActive, uiPrefs.autoScrollSpeed, spreads.size) {
-                if (!autoScrollActive) return@LaunchedEffect
-                while (autoScrollActive) {
-                    val delayMs = ((11 - uiPrefs.autoScrollSpeed.coerceIn(1, 10)) * 1_100L).coerceIn(1_200L, 11_000L)
-                    delay(delayMs)
-                    if (!autoScrollActive) break
+            LaunchedEffect(autoReadActive, uiPrefs.autoScrollSpeed, spreads.size, hasModalOpen) {
+                if (!autoReadActive || hasModalOpen) return@LaunchedEffect
+                val speed = uiPrefs.autoScrollSpeed.coerceIn(1, 10)
+                val intervalMs = (9_500L - (speed - 1) * 800L).coerceAtLeast(1_800L)
+                while (autoReadActive) {
+                    delay(intervalMs)
+                    if (!autoReadActive) break
                     val next = spreadPagerState.currentPage + 1
                     if (next < currentSpreads.size) {
                         spreadPagerState.animateScrollToPage(next)
                     } else {
-                        autoScrollActive = false
+                        autoReadActive = false
+                        showEndSheet = true
                     }
                 }
             }
 
-            LaunchedEffect(volumeKeyEvents, uiPrefs.volumeKeyPaging) {
-                volumeKeyEvents.collect { delta ->
-                    if (!uiPrefs.volumeKeyPaging) return@collect
-                    val target = (spreadPagerState.currentPage + delta).coerceIn(0, (currentSpreads.size - 1).coerceAtLeast(0))
+            LaunchedEffect(volumeKeyEvents, uiPrefs.volumeKeyPaging, uiPrefs.volumeKeyInvert, hasModalOpen) {
+                volumeKeyEvents.collect { rawDelta ->
+                    if (!uiPrefs.volumeKeyPaging || hasModalOpen) return@collect
+                    autoReadActive = false
+                    val delta = if (uiPrefs.volumeKeyInvert) -rawDelta else rawDelta
+                    val lastIdx = (currentSpreads.size - 1).coerceAtLeast(0)
+                    if (delta > 0 && spreadPagerState.currentPage >= lastIdx) {
+                        showEndSheet = true
+                        return@collect
+                    }
+                    val target = (spreadPagerState.currentPage + delta).coerceIn(0, lastIdx)
                     if (target != spreadPagerState.currentPage) {
+                        zoomState.reset()
                         spreadPagerState.animateScrollToPage(target)
                     }
                 }
@@ -437,8 +603,14 @@ fun ReaderScreen(
                 val (targetPage, nonce) = state.jumpToPageEvent ?: return@LaunchedEffect
                 controller.consumeJumpToPageEvent(nonce)
                 val targetSpread = currentSpreads.indexOfFirst { targetPage in it }.coerceAtLeast(0)
+                zoomState.reset()
                 if (spreadPagerState.currentPage != targetSpread) {
-                    spreadPagerState.scrollToPage(targetSpread)
+                    isProgrammaticJump = true
+                    try {
+                        spreadPagerState.scrollToPage(targetSpread)
+                    } finally {
+                        isProgrammaticJump = false
+                    }
                 }
             }
 
@@ -450,7 +622,7 @@ fun ReaderScreen(
                     .distinctUntilChanged()
                     .collect { pagesInSpread ->
                         if (pagesInSpread == null) return@collect
-                        spreadPinching = false
+                        zoomState.reset()
                         pagesInSpread.firstOrNull()?.let { controller.onReaderPageFocused(it) }
                         pagesInSpread.drop(1).forEach { second -> controller.ensureReaderPageLoaded(second) }
                     }
@@ -460,8 +632,66 @@ fun ReaderScreen(
                 state = spreadPagerState,
                 reverseLayout = reverseLayout,
                 beyondViewportPageCount = 1,
-                userScrollEnabled = !spreadPinching,
-                modifier = Modifier.fillMaxSize(),
+                userScrollEnabled = !zoomState.isZoomed,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .readerGestures(
+                        zoomState = zoomState,
+                        onNormalTap = { pos, vpSize ->
+                            if (autoReadActive) {
+                                autoReadActive = false
+                                return@readerGestures
+                            }
+                            if (!uiPrefs.tapToTurn) {
+                                controller.toggleReaderHud()
+                                return@readerGestures
+                            }
+                            val w = vpSize.width.toFloat()
+                            val curIdx = spreadPagerState.currentPage
+                            val lastIdx = (currentSpreads.size - 1).coerceAtLeast(0)
+                            when {
+                                pos.x < w / 3f -> {
+                                    val delta = if (reverseLayout) 1 else -1
+                                    if (delta > 0 && curIdx >= lastIdx) {
+                                        showEndSheet = true
+                                    } else {
+                                        val next = (curIdx + delta).coerceIn(0, lastIdx)
+                                        if (next != curIdx) {
+                                            uiScope.launch { spreadPagerState.animateScrollToPage(next, animationSpec = tween(CLICK_PAGE_TURN_ANIMATION_MS)) }
+                                        }
+                                    }
+                                }
+                                pos.x > w * 2f / 3f -> {
+                                    val delta = if (reverseLayout) -1 else 1
+                                    if (delta > 0 && curIdx >= lastIdx) {
+                                        showEndSheet = true
+                                    } else {
+                                        val next = (curIdx + delta).coerceIn(0, lastIdx)
+                                        if (next != curIdx) {
+                                            uiScope.launch { spreadPagerState.animateScrollToPage(next, animationSpec = tween(CLICK_PAGE_TURN_ANIMATION_MS)) }
+                                        }
+                                    }
+                                }
+                                else -> controller.toggleReaderHud()
+                            }
+                        },
+                        onZoomedCenterTap = {
+                            autoReadActive = false
+                            controller.toggleReaderHud()
+                        },
+                        onLongPress = { pos, vpSize ->
+                            autoReadActive = false
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val spreadPages = currentSpreads.getOrElse(spreadPagerState.currentPage) { listOf(state.currentPage) }
+                            val chosen = if (spreadPages.size == 2) {
+                                val ordered = if (reverseLayout) listOf(spreadPages[1], spreadPages[0]) else spreadPages
+                                if (pos.x < vpSize.width / 2f) ordered[0] else ordered[1]
+                            } else {
+                                spreadPages.first()
+                            }
+                            longPressedPage = chosen
+                        },
+                    ),
             ) { spreadIdx ->
                 val spreadPages = spreads.getOrElse(spreadIdx) { listOf(1) }
                 val isFocused = spreadIdx == spreadPagerState.currentPage
@@ -483,26 +713,8 @@ fun ReaderScreen(
                         engine = controller.engine,
                         pageState = ps,
                         isFocused = isFocused,
-                        tapToTurn = uiPrefs.tapToTurn,
                         autoCropMargins = uiPrefs.autoCropMargins,
-                        onPinchStateChanged = { pinching -> if (isFocused) spreadPinching = pinching },
-                        onTapLeft = {
-                            autoScrollActive = false
-                            val delta = if (reverseLayout) 1 else -1
-                            val next = (spreadIdx + delta).coerceIn(0, (spreads.size - 1).coerceAtLeast(0))
-                            if (next != spreadIdx) uiScope.launch { spreadPagerState.animateScrollToPage(next) }
-                        },
-                        onTapRight = {
-                            autoScrollActive = false
-                            val delta = if (reverseLayout) -1 else 1
-                            val next = (spreadIdx + delta).coerceIn(0, (spreads.size - 1).coerceAtLeast(0))
-                            if (next != spreadIdx) uiScope.launch { spreadPagerState.animateScrollToPage(next) }
-                        },
-                        onTapCenter = { controller.toggleReaderHud() },
-                        onLongPress = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            longPressedPage = p
-                        },
+                        zoomState = zoomState,
                         onRetryNl = { controller.ensureReaderPageLoaded(p, forceNlReload = true) },
                         isLoggedIn = isLoggedIn,
                         onOpenLogin = onOpenLogin,
@@ -510,41 +722,20 @@ fun ReaderScreen(
                 } else {
                     val ordered = if (reverseLayout) listOf(spreadPages[1], spreadPages[0]) else spreadPages
                     DoublePageSpreadCanvas(
-                        gid = state.gid,
                         engine = controller.engine,
                         leftState = state.pages[ordered[0]] ?: ReaderPageState(ordered[0], isLoading = isFocused),
                         rightState = state.pages[ordered[1]] ?: ReaderPageState(ordered[1], isLoading = isFocused),
                         isFocused = isFocused,
-                        tapToTurn = uiPrefs.tapToTurn,
                         autoCropMargins = uiPrefs.autoCropMargins,
-                        onPinchStateChanged = { pinching -> if (isFocused) spreadPinching = pinching },
-                        onTapLeft = {
-                            autoScrollActive = false
-                            val delta = if (reverseLayout) 1 else -1
-                            val next = (spreadIdx + delta).coerceIn(0, (spreads.size - 1).coerceAtLeast(0))
-                            if (next != spreadIdx) uiScope.launch { spreadPagerState.animateScrollToPage(next) }
-                        },
-                        onTapRight = {
-                            autoScrollActive = false
-                            val delta = if (reverseLayout) -1 else 1
-                            val next = (spreadIdx + delta).coerceIn(0, (spreads.size - 1).coerceAtLeast(0))
-                            if (next != spreadIdx) uiScope.launch { spreadPagerState.animateScrollToPage(next) }
-                        },
-                        onTapCenter = { controller.toggleReaderHud() },
-                        onLongPressPage = { pressedP ->
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            longPressedPage = pressedP
-                        },
                         onRetryNl = { p -> controller.ensureReaderPageLoaded(p, forceNlReload = true) },
                     )
                 }
             }
         } else {
+            // 1:1 Hitonsee ComicScrollRead (Webtoon) + Tall-Image Region Tiling + Tap-to-Turn + Width% + Page Gap!
             val cachedRatios = remember(state.gid) { mutableStateMapOf<Int, Float>() }
             val tallPageSpecs = remember(state.gid) { mutableStateMapOf<Int, TallPageSpec>() }
-            var webtoonScale by remember(state.gid) { mutableFloatStateOf(1f) }
-            var webtoonOffsetX by remember(state.gid) { mutableFloatStateOf(0f) }
-            var webtoonViewport by remember { mutableStateOf(IntSize.Zero) }
+            var tapTurnJob by remember { mutableStateOf<Job?>(null) }
 
             LaunchedEffect(state.gid, state.pages) {
                 state.pages.forEach { (p, ps) ->
@@ -614,48 +805,72 @@ fun ReaderScreen(
             val currentRows by rememberUpdatedState(rows)
             val currentPageToRow by rememberUpdatedState(pageToFirstRowIdx)
 
-            LaunchedEffect(listState) {
-                snapshotFlow { listState.isScrollInProgress }
-                    .distinctUntilChanged()
-                    .collect { scrolling ->
-                        if (scrolling && state.showHud) controller.setReaderHudVisible(false)
-                    }
-            }
-
-            LaunchedEffect(autoScrollActive, uiPrefs.autoScrollSpeed, listState) {
-                if (!autoScrollActive) return@LaunchedEffect
-                var lastFrameNs = 0L
-                while (autoScrollActive) {
-                    withFrameNanos { frameNs ->
-                        if (lastFrameNs != 0L) {
-                            val dtSec = ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                            val pxPerSec = 110f + uiPrefs.autoScrollSpeed.coerceIn(1, 10) * 65f
-                            val delta = pxPerSec * dtSec
-                            if (delta > 0f) {
-                                val consumed = listState.dispatchRawDelta(delta)
-                                if (consumed < delta * 0.1f && !listState.canScrollForward) {
-                                    autoScrollActive = false
-                                }
-                            }
-                        }
-                        lastFrameNs = frameNs
+            fun scrollWebtoonByPageDelta(delta: Int) {
+                val targetPage = (state.currentPage + delta).coerceIn(1, totalPages)
+                if (targetPage == state.currentPage) return
+                val rowIdx = currentPageToRow[targetPage]
+                    ?: (targetPage - 1).coerceIn(0, (currentRows.size - 1).coerceAtLeast(0))
+                controller.onReaderPageFocused(targetPage)
+                tapTurnJob?.cancel()
+                tapTurnJob = uiScope.launch {
+                    try {
+                        listState.slideToIndexTop(rowIdx, ReaderTapTurnSpec)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     }
                 }
             }
 
-            LaunchedEffect(volumeKeyEvents, uiPrefs.volumeKeyPaging) {
-                volumeKeyEvents.collect { delta ->
-                    if (!uiPrefs.volumeKeyPaging) return@collect
-                    val step = (webtoonViewport.height.takeIf { it > 0 } ?: 1400) * 0.82f
-                    listState.animateScrollBy(delta * step)
+            LaunchedEffect(listState) {
+                snapshotFlow { listState.isScrollInProgress }
+                    .distinctUntilChanged()
+                    .collect { scrolling ->
+                        if (scrolling && !isProgrammaticJump && state.showHud) controller.setReaderHudVisible(false)
+                    }
+            }
+
+            // 1:1 Hitonsee Webtoon smooth frame-synced Auto-Read loop
+            LaunchedEffect(autoReadActive, uiPrefs.autoScrollSpeed, listState, hasModalOpen) {
+                if (!autoReadActive || hasModalOpen) return@LaunchedEffect
+                val speed = uiPrefs.autoScrollSpeed.coerceIn(1, 10)
+                val pxPerSecond = with(density) { (36f + (speed - 1) * 32f).dp.toPx() }
+                var lastFrameNs = withFrameNanos { it }
+                while (autoReadActive) {
+                    val frameNs = withFrameNanos { it }
+                    val dtSec = ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    lastFrameNs = frameNs
+                    if (dtSec > 0f) {
+                        if (!listState.canScrollForward) {
+                            autoReadActive = false
+                            break
+                        }
+                        listState.scrollBy(pxPerSecond * dtSec)
+                    }
+                }
+            }
+
+            LaunchedEffect(volumeKeyEvents, uiPrefs.volumeKeyPaging, uiPrefs.volumeKeyInvert, hasModalOpen) {
+                volumeKeyEvents.collect { rawDelta ->
+                    if (!uiPrefs.volumeKeyPaging || hasModalOpen) return@collect
+                    autoReadActive = false
+                    zoomState.reset()
+                    val delta = if (uiPrefs.volumeKeyInvert) -rawDelta else rawDelta
+                    scrollWebtoonByPageDelta(delta)
                 }
             }
 
             LaunchedEffect(state.jumpToPageEvent) {
                 val (targetPage, nonce) = state.jumpToPageEvent ?: return@LaunchedEffect
                 controller.consumeJumpToPageEvent(nonce)
-                val rowIdx = currentPageToRow[targetPage] ?: (targetPage - 1).coerceIn(0, (currentRows.size - 1).coerceAtLeast(0))
-                listState.scrollToItem(rowIdx)
+                val rowIdx = currentPageToRow[targetPage]
+                    ?: (targetPage - 1).coerceIn(0, (currentRows.size - 1).coerceAtLeast(0))
+                zoomState.reset()
+                isProgrammaticJump = true
+                try {
+                    listState.scrollToItem(rowIdx)
+                } finally {
+                    isProgrammaticJump = false
+                }
             }
 
             LaunchedEffect(listState, state.gid) {
@@ -704,197 +919,219 @@ fun ReaderScreen(
                     }
             }
 
-            val density = LocalDensity.current
-            val zoomedVerticalPadDp = remember(webtoonScale, webtoonViewport.height) {
-                if (webtoonScale <= 1.02f || webtoonViewport.height <= 0) 0.dp
-                else {
-                    val extraPx = webtoonViewport.height * (webtoonScale - 1f) / (2f * webtoonScale)
-                    with(density) { extraPx.toDp() }
-                }
-            }
+            val widthFraction = uiPrefs.readerWidthPercent.coerceIn(70, 100) / 100f
 
-            Box(
+            LazyColumn(
+                state = listState,
+                userScrollEnabled = !zoomState.isZoomed,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(if (uiPrefs.readerShowPageGap) 8.dp else 0.dp),
                 modifier = Modifier
                     .fillMaxSize()
-                    .clipToBounds()
-                    .onSizeChanged { webtoonViewport = it }
-                    .pointerInput(state.gid) {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false)
-                            do {
-                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                                val pressedCount = event.changes.count { it.pressed }
-                                if (pressedCount >= 2) {
-                                    val zoomChange = event.calculateZoom()
-                                    val panChange = event.calculatePan()
-                                    val nextScale = (webtoonScale * zoomChange).coerceIn(1f, 3f)
-                                    webtoonScale = nextScale
-                                    webtoonOffsetX = if (nextScale > 1.02f) {
-                                        val maxX = size.width * (nextScale - 1f) / 2f
-                                        (webtoonOffsetX + panChange.x).coerceIn(-maxX, maxX)
-                                    } else 0f
-                                    event.changes.forEach { if (it.pressed) it.consume() }
-                                } else if (pressedCount == 1 && webtoonScale > 1.02f) {
-                                    val panChange = event.calculatePan()
-                                    if (abs(panChange.x) > abs(panChange.y) * 1.15f) {
-                                        val maxX = size.width * (webtoonScale - 1f) / 2f
-                                        webtoonOffsetX = (webtoonOffsetX + panChange.x).coerceIn(-maxX, maxX)
-                                        event.changes.forEach { if (it.pressed) it.consume() }
-                                    } else if (abs(panChange.y) > 0.5f) {
-                                        val scaledDeltaY = -panChange.y / webtoonScale
-                                        listState.dispatchRawDelta(scaledDeltaY)
-                                        event.changes.forEach { if (it.pressed) it.consume() }
-                                    }
-                                }
-                            } while (event.changes.any { it.pressed })
-                        }
-                    }
-                    .pointerInput(state.gid) {
-                        detectTapGestures(
-                            onDoubleTap = { tap ->
-                                autoScrollActive = false
-                                if (webtoonScale > 1.15f) {
-                                    webtoonScale = 1f
-                                    webtoonOffsetX = 0f
-                                } else {
-                                    val targetScale = 2.0f
-                                    val maxX = size.width * (targetScale - 1f) / 2f
-                                    val centered = (size.width / 2f - tap.x) * (targetScale - 1f)
-                                    webtoonScale = targetScale
-                                    webtoonOffsetX = centered.coerceIn(-maxX, maxX)
-                                }
-                            },
-                            onLongPress = {
-                                autoScrollActive = false
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                longPressedPage = state.currentPage
-                            },
-                            onTap = {
-                                if (autoScrollActive) {
-                                    autoScrollActive = false
-                                } else {
-                                    controller.toggleReaderHud()
-                                }
-                            },
-                        )
-                    },
-            ) {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(vertical = zoomedVerticalPadDp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = webtoonScale
-                            scaleY = webtoonScale
-                            translationX = webtoonOffsetX
+                    .readerGestures(
+                        zoomState = zoomState,
+                        onZoomedVerticalScroll = { deltaY -> listState.dispatchRawDelta(deltaY) },
+                        onNormalTap = { pos, vpSize ->
+                            if (autoReadActive) {
+                                autoReadActive = false
+                                return@readerGestures
+                            }
+                            if (!uiPrefs.tapToTurn) {
+                                controller.toggleReaderHud()
+                                return@readerGestures
+                            }
+                            val h = vpSize.height.toFloat()
+                            when {
+                                pos.y < h / 3f -> scrollWebtoonByPageDelta(-1)
+                                pos.y > h * 2f / 3f -> scrollWebtoonByPageDelta(1)
+                                else -> controller.toggleReaderHud()
+                            }
                         },
-                ) {
-                    items(items = rows, key = { it.key }) { row ->
-                        when (row) {
-                            is WebtoonRow.SinglePage -> {
-                                val pageIndex = row.pageIndex
-                                val isPrimary = pageIndex == state.currentPage
-                                val pageState = state.pages[pageIndex] ?: ReaderPageState(pageIndex, isLoading = isPrimary)
-                                LaunchedEffect(state.gid, pageIndex, isPrimary, pageState.hasContent, pageState.isLoading, pageState.error) {
-                                    if (isPrimary && !pageState.hasContent && !pageState.isLoading && pageState.error.isBlank()) {
-                                        controller.ensureReaderPageLoaded(pageIndex)
-                                    }
+                        onZoomedCenterTap = {
+                            autoReadActive = false
+                            controller.toggleReaderHud()
+                        },
+                        onLongPress = { pos, _ ->
+                            autoReadActive = false
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val activeRows = currentRows
+                            val layout = listState.layoutInfo
+                            val hitY = pos.y + layout.viewportStartOffset
+                            val hitItem = layout.visibleItemsInfo.firstOrNull { item ->
+                                hitY >= item.offset && hitY <= (item.offset + item.size)
+                            }
+                            val hitPage = hitItem?.let { activeRows.getOrNull(it.index)?.pageIndex }
+                            longPressedPage = (hitPage ?: state.currentPage).coerceIn(1, totalPages)
+                        },
+                    ),
+            ) {
+                items(items = rows, key = { it.key }) { row ->
+                    when (row) {
+                        is WebtoonRow.SinglePage -> {
+                            val pageIndex = row.pageIndex
+                            val isPrimary = pageIndex == state.currentPage
+                            val pageState = state.pages[pageIndex] ?: ReaderPageState(pageIndex, isLoading = isPrimary)
+                            LaunchedEffect(state.gid, pageIndex, isPrimary, pageState.hasContent, pageState.isLoading, pageState.error) {
+                                if (isPrimary && !pageState.hasContent && !pageState.isLoading && pageState.error.isBlank()) {
+                                    controller.ensureReaderPageLoaded(pageIndex)
                                 }
-                                WebtoonPageItem(
-                                    engine = controller.engine,
-                                    pageState = pageState,
-                                    isFocused = isPrimary,
-                                    autoCropMargins = uiPrefs.autoCropMargins,
-                                    cachedRatio = cachedRatios[pageIndex],
-                                    onRetryNl = { controller.ensureReaderPageLoaded(pageIndex, forceNlReload = true) },
-                                    isLoggedIn = isLoggedIn,
-                                    onOpenLogin = onOpenLogin,
-                                )
                             }
-                            is WebtoonRow.TallStrip -> {
-                                val fallbackBmp = state.pages[row.pageIndex]?.bitmap
-                                TallWebtoonSingleStripItem(
-                                    engine = controller.engine,
-                                    row = row,
-                                    fallbackBitmap = fallbackBmp,
-                                )
-                            }
+                            val spriteRatio = pageState.placeholderSprite
+                                ?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+                                ?.let { (it.width.toFloat() / it.height.toFloat()).coerceIn(0.05f, 3f) }
+                            WebtoonPageItem(
+                                engine = controller.engine,
+                                pageState = pageState,
+                                isFocused = isPrimary,
+                                autoCropMargins = uiPrefs.autoCropMargins,
+                                cachedRatio = cachedRatios[pageIndex] ?: state.resolvedAspectRatios[pageIndex] ?: spriteRatio,
+                                widthFraction = widthFraction,
+                                splitWidePages = uiPrefs.readerSplitWidePages,
+                                onRetryNl = { controller.ensureReaderPageLoaded(pageIndex, forceNlReload = true) },
+                                isLoggedIn = isLoggedIn,
+                                onOpenLogin = onOpenLogin,
+                            )
+                        }
+                        is WebtoonRow.TallStrip -> {
+                            val fallbackBmp = state.pages[row.pageIndex]?.bitmap
+                            TallWebtoonSingleStripItem(
+                                engine = controller.engine,
+                                row = row,
+                                fallbackBitmap = fallbackBmp,
+                                widthFraction = widthFraction,
+                            )
                         }
                     }
+                }
+                // End-of-Gallery Completion Footer Card for Webtoon mode
+                item(key = "reader_webtoon_end_card") {
+                    ReaderEndOfGalleryCard(
+                        totalPages = totalPages,
+                        isOffline = state.isOfflineSession,
+                        matchedDetail = matchedDetail,
+                        onBack = onBack,
+                        onOpenSimilar = {
+                            val q = matchedDetail?.let { buildSimilarGalleryQuery(it) }.orEmpty()
+                            if (q.isNotBlank()) onOpenSimilarSearch(q)
+                        },
+                        onOpenVersion = onOpenVersionGallery,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 28.dp),
+                    )
                 }
             }
         }
 
-        // Optional OLED Dimming overlay for comfortable pitch-black night reading
-        if (uiPrefs.oledDimAlpha > 0.01f) {
+        // 1:1 Hitonsee Night Dim overlay (active whenever unified brightness slider < 0)
+        if (nightDimAlpha > 0f) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = uiPrefs.oledDimAlpha.coerceIn(0f, 0.75f))),
+                    .background(Color.Black.copy(alpha = nightDimAlpha)),
             )
         }
 
-        // Floating Hands-Free Auto-Scroll indicator pill
-        if (autoScrollActive && !state.showHud) {
+        // Subtle floating indicator while Auto-Read is running
+        if (autoReadActive && !state.showHud) {
             Surface(
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
-                shape = RoundedCornerShape(18.dp),
+                color = Color(0xCC14151A),
+                shape = RoundedCornerShape(8.dp),
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
+                    .align(Alignment.TopStart)
                     .statusBarsPadding()
                     .displayCutoutPadding()
-                    .padding(top = 10.dp, end = 12.dp)
-                    .clickable { autoScrollActive = false },
+                    .padding(top = 10.dp, start = 12.dp)
+                    .clickable { autoReadActive = false },
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(Icons.Rounded.Pause, contentDescription = "暂停自动阅读", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(5.dp))
                     Text(
-                        text = if (state.mode == ReaderMode.WEBTOON) "自动滚屏 ×${uiPrefs.autoScrollSpeed} · 点此停" else "自动翻页 ×${uiPrefs.autoScrollSpeed} · 点此停",
+                        text = if (state.mode == ReaderMode.WEBTOON) "自动阅读 ×${uiPrefs.autoScrollSpeed} · 点停" else "自动翻页 ×${uiPrefs.autoScrollSpeed} · 点停",
                         color = MaterialTheme.colorScheme.primary,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Medium,
                     )
                 }
             }
         }
 
-        if (uiPrefs.showCornerHud && !state.showHud) {
-            ReaderCornerMiniHud(
-                state = state,
-                uiPrefs = uiPrefs,
-                totalPages = totalPages,
-                clockAndBattery = clockAndBattery,
-            )
+        // Non-intrusive one-tap official 443 + 1280px preset banner when DIRECT_DOH experiences repeated slowness
+        if (state.showDirectOptimizationHint && !state.showHud && !hasModalOpen) {
+            var isApplyingOpt by remember { mutableStateOf(false) }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = OledColors.SurfaceElevated.copy(alpha = 0.94f),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 18.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "免代理直连较慢？推荐开启官方极速配置",
+                            color = OledColors.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "仅 443 端口 + 1280px（免费、0 GP，单页仍可随时看原图）",
+                            color = OledColors.TextSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    TextButton(
+                        onClick = { controller.dismissDirectOptimizationHint() },
+                        enabled = !isApplyingOpt,
+                    ) { Text("忽略", fontSize = 11.5.sp, color = OledColors.TextSecondary) }
+                    Button(
+                        onClick = {
+                            if (isApplyingOpt) return@Button
+                            isApplyingOpt = true
+                            controller.applyDirectOptimizationPreset { _, msg ->
+                                isApplyingOpt = false
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        enabled = !isApplyingOpt,
+                        shape = RoundedCornerShape(10.dp),
+                    ) { Text(if (isApplyingOpt) "开启中..." else "一键开启", fontSize = 11.5.sp) }
+                }
+            }
         }
 
+        // 1:1 Hitonsee Corner Mini HUD
+        ReaderCornerMiniHud(
+            visible = uiPrefs.showCornerHud && !state.showHud && !hasModalOpen,
+            state = state,
+            uiPrefs = uiPrefs,
+            totalPages = totalPages,
+            isLightBackground = isLightBackground,
+        )
+
+        // 1:1 Hitonsee Pure-Black Feathered Top Bar
         ReaderTopGlassHud(
             state = state,
             uiPrefs = uiPrefs,
             totalPages = totalPages,
-            autoScrollActive = autoScrollActive,
-            currentPageBookmarked = currentPageBookmarked,
             isLoggedIn = isLoggedIn,
+            isDownloaded = isDownloaded,
             onBack = onBack,
-            onToggleAutoScroll = {
-                autoScrollActive = !autoScrollActive
-                if (autoScrollActive) controller.setReaderHudVisible(false)
-            },
-            onToggleBookmark = {
-                val added = controller.toggleReaderPageBookmark(state.currentPage)
-                Toast.makeText(
-                    context,
-                    if (added) "已加入单页书签 (P${state.currentPage})" else "已取消该页书签",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            },
             onClickFavorite = {
-                if (state.favoriteSlot != null) {
+                if (!isLoggedIn) {
+                    Toast.makeText(context, "请先登录后使用云端收藏夹", Toast.LENGTH_SHORT).show()
+                    onOpenLogin()
+                } else if (state.favoriteSlot != null) {
                     showUnfavoriteConfirm = true
                 } else {
                     controller.updateGalleryFavorite(
@@ -906,16 +1143,72 @@ fun ReaderScreen(
                     }
                 }
             },
-            onOpenSettings = { showSettingsSheet = true },
+            onLongClickFavorite = {
+                if (!isLoggedIn) {
+                    Toast.makeText(context, "请先登录后使用云端收藏夹", Toast.LENGTH_SHORT).show()
+                    onOpenLogin()
+                } else {
+                    controller.setReaderHudVisible(false)
+                    showFavoriteFolderSheet = true
+                }
+            },
+            onDownloadGallery = {
+                if (isDownloaded) {
+                    Toast.makeText(context, "该画廊已完整离线缓存", Toast.LENGTH_SHORT).show()
+                } else {
+                    requestNotifPermission()
+                    controller.enqueueDownloadForCurrentReader { _, msg ->
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
         )
 
+        // 1:1 Hitonsee Pure-Black Feathered Bottom Bar
         ReaderBottomScrubberHud(
-            controller = controller,
             state = state,
+            uiPrefs = uiPrefs,
             totalPages = totalPages,
-            scrubbingPage = scrubbingPage,
-            onScrubbingPageChanged = { scrubbingPage = it },
-            onOpenJumpDialog = { showJumpDialog = true },
+            autoReadActive = autoReadActive,
+            showAutoReadBar = showAutoReadBar,
+            showResetZoom = zoomState.isZoomed,
+            onPageSelectedLive = { target ->
+                zoomState.reset()
+                controller.jumpToReaderPage(target)
+            },
+            onResetZoom = { zoomState.animateReset(uiScope) },
+            onOpenThumbnails = {
+                controller.refreshReaderPageTokens()
+                controller.setReaderHudVisible(false)
+                showThumbnailsSheet = true
+            },
+            onToggleAutoReadBar = {
+                if (autoReadActive) {
+                    autoReadActive = false
+                } else {
+                    showAutoReadBar = !showAutoReadBar
+                }
+            },
+            onToggleAutoReadRunning = {
+                if (autoReadActive) {
+                    autoReadActive = false
+                } else {
+                    showAutoReadBar = false
+                    controller.setReaderHudVisible(false)
+                    autoReadActive = true
+                }
+            },
+            onAutoScrollSpeedChange = { speed ->
+                controller.updateUiPrefs(uiPrefs.copy(autoScrollSpeed = speed.coerceIn(1, 10)))
+            },
+            onCloseAutoReadBar = {
+                autoReadActive = false
+                showAutoReadBar = false
+            },
+            onOpenSettings = {
+                controller.setReaderHudVisible(false)
+                showSettingsSheet = true
+            },
         )
     }
 
@@ -931,15 +1224,31 @@ fun ReaderScreen(
         )
     }
 
-    if (showJumpDialog) {
-        ReaderJumpToPageDialog(
-            currentPage = state.currentPage,
-            totalPages = totalPages,
-            onDismiss = { showJumpDialog = false },
-            onJump = { target ->
-                controller.jumpToReaderPage(target)
-                controller.setReaderHudVisible(false)
+    if (showFavoriteFolderSheet) {
+        ReaderFavoriteFolderSheet(
+            folders = favState.folders,
+            currentSlot = state.favoriteSlot,
+            onSelectSlot = { slot ->
+                showFavoriteFolderSheet = false
+                controller.updateGalleryFavorite(gid = state.gid, token = state.token, favcat = slot) { _, msg ->
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
             },
+            onDismiss = { showFavoriteFolderSheet = false },
+        )
+    }
+
+    if (showThumbnailsSheet) {
+        ReaderThumbnailGridSheet(
+            controller = controller,
+            state = state,
+            totalPages = totalPages,
+            galleryBookmarks = galleryBookmarks,
+            onSelectPage = { target ->
+                zoomState.reset()
+                controller.jumpToReaderPage(target)
+            },
+            onDismiss = { showThumbnailsSheet = false },
         )
     }
 
@@ -955,23 +1264,137 @@ fun ReaderScreen(
             suppressAutoLock = suppressAutoLock,
             onDismiss = { longPressedPage = null },
             onOpenLogin = onOpenLogin,
-            onReverseImageSearchDone = onReverseImageSearchDone,
+            onReverseImageSearchSession = onReverseImageSearchSession,
         )
+    }
+
+    if (showEndSheet) {
+        HitonseeBottomSheet(
+            onDismissRequest = { showEndSheet = false },
+            scrollable = false,
+        ) {
+            ReaderEndOfGalleryCard(
+                totalPages = totalPages,
+                isOffline = state.isOfflineSession,
+                matchedDetail = matchedDetail,
+                onBack = {
+                    showEndSheet = false
+                    onBack()
+                },
+                onOpenSimilar = {
+                    showEndSheet = false
+                    val q = matchedDetail?.let { buildSimilarGalleryQuery(it) }.orEmpty()
+                    if (q.isNotBlank()) onOpenSimilarSearch(q)
+                },
+                onOpenVersion = { g, t ->
+                    showEndSheet = false
+                    onOpenVersionGallery(g, t)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+            )
+        }
     }
 
     if (showSettingsSheet) {
         ReaderSettingsSheet(
-            context = context,
             controller = controller,
             state = state,
             uiPrefs = uiPrefs,
-            isLoggedIn = isLoggedIn,
             onDismiss = { showSettingsSheet = false },
-            onOpenLogin = onOpenLogin,
-            onStartAutoScroll = {
-                controller.setReaderHudVisible(false)
-                autoScrollActive = true
-            },
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReaderEndOfGalleryCard(
+    totalPages: Int,
+    isOffline: Boolean,
+    matchedDetail: com.igonso.eh.model.GalleryDetail?,
+    onBack: () -> Unit,
+    onOpenSimilar: () -> Unit,
+    onOpenVersion: (Long, String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircleOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(26.dp),
+            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "已读完本画廊",
+                    color = OledColors.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "共 $totalPages 页",
+                    color = OledColors.TextSecondary,
+                    fontSize = 12.sp,
+                )
+            }
+            if (!isOffline && matchedDetail != null && (matchedDetail.parentLink != null || matchedDetail.newerVersions.isNotEmpty())) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    matchedDetail.parentLink?.let { parent ->
+                        HitonseeTagChip(
+                            label = "父版本 #${parent.gid}",
+                            onClick = { onOpenVersion(parent.gid, parent.token) },
+                        )
+                    }
+                    matchedDetail.newerVersions.forEach { newer ->
+                        HitonseeTagChip(
+                            label = "新版 · ${newer.title.take(16)}",
+                            selected = true,
+                            onClick = { onOpenVersion(newer.gid, newer.token) },
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (!isOffline && matchedDetail != null) {
+                    OutlinedButton(
+                        onClick = onOpenSimilar,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f).height(42.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.ManageSearch, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("相似画廊", fontSize = 13.sp)
+                    }
+                }
+                Button(
+                    onClick = onBack,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).height(42.dp),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("返回详情", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@ package com.igonso.app.data.store
 import com.igonso.app.data.DownloadGalleryTask
 import com.igonso.app.data.DownloadStatus
 import com.igonso.app.data.PageBookmark
+import com.igonso.app.data.QuickSearchBookmark
 import com.igonso.app.data.ReadHistoryEntry
 import com.igonso.eh.model.EhAuthCookie
 import com.igonso.eh.model.EhCategory
@@ -115,6 +116,69 @@ data class PageBookmarkDto(
             pageIndex = bm.pageIndex,
             totalPages = bm.totalPages,
             note = bm.note,
+            createdAtMs = bm.createdAtMs,
+        )
+    }
+}
+
+@Serializable
+data class QuickSearchBookmarkDto(
+    val id: String = "",
+    val name: String = "",
+    val tabName: String = "FRONT",
+    val toplistPeriodName: String = "YESTERDAY",
+    val keyword: String = "",
+    val categoryNames: List<String> = emptyList(),
+    val minRating: Int = 0,
+    val minPages: Int = 0,
+    val maxPages: Int = 0,
+    val showExpunged: Boolean = false,
+    val onlyChinese: Boolean = false,
+    val hideAi: Boolean = false,
+    val nextCursor: String? = null,
+    val jump: String? = null,
+    val range: Int? = null,
+    val createdAtMs: Long = 0L,
+) {
+    fun toDomain(): QuickSearchBookmark? {
+        if (id.isBlank() || name.isBlank()) return null
+        return QuickSearchBookmark(
+            id = id,
+            name = name.take(64),
+            tabName = tabName,
+            toplistPeriodName = toplistPeriodName,
+            keyword = keyword,
+            categoryNames = categoryNames.filter { runCatching { EhCategory.valueOf(it) }.isSuccess }.distinct(),
+            minRating = minRating.coerceIn(0, 5),
+            minPages = minPages.coerceAtLeast(0),
+            maxPages = maxPages.coerceAtLeast(0),
+            showExpunged = showExpunged,
+            onlyChinese = onlyChinese,
+            hideAi = hideAi,
+            nextCursor = nextCursor?.takeIf { it.isNotBlank() },
+            jump = jump?.takeIf { it.isNotBlank() },
+            range = range?.takeIf { it in 0..100 },
+            createdAtMs = createdAtMs,
+        )
+    }
+
+    companion object {
+        fun fromDomain(bm: QuickSearchBookmark): QuickSearchBookmarkDto = QuickSearchBookmarkDto(
+            id = bm.id,
+            name = bm.name,
+            tabName = bm.tabName,
+            toplistPeriodName = bm.toplistPeriodName,
+            keyword = bm.keyword,
+            categoryNames = bm.categoryNames,
+            minRating = bm.minRating,
+            minPages = bm.minPages,
+            maxPages = bm.maxPages,
+            showExpunged = bm.showExpunged,
+            onlyChinese = bm.onlyChinese,
+            hideAi = bm.hideAi,
+            nextCursor = bm.nextCursor,
+            jump = bm.jump,
+            range = bm.range,
             createdAtMs = bm.createdAtMs,
         )
     }

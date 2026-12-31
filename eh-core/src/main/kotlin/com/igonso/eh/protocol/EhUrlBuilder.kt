@@ -2,6 +2,7 @@ package com.igonso.eh.protocol
 
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.EhNetworkConfig
+import com.igonso.eh.model.FavoritesSortOrder
 import com.igonso.eh.model.SearchQuery
 import com.igonso.eh.model.SearchTab
 import com.igonso.eh.model.ToplistPeriod
@@ -72,6 +73,14 @@ class EhUrlBuilder(
         if (!query.nextCursor.isNullOrBlank()) {
             urlBuilder.addQueryParameter("next", query.nextCursor)
         }
+        val cleanJump = query.jump?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanJump != null) {
+            urlBuilder.addQueryParameter("jump", cleanJump)
+        }
+        val safeRange = query.range?.takeIf { it in 0..100 }
+        if (safeRange != null) {
+            urlBuilder.addQueryParameter("range", safeRange.toString())
+        }
         return urlBuilder.build().toString()
     }
 
@@ -84,6 +93,14 @@ class EhUrlBuilder(
             .addQueryParameter("tl", period.tlCode.toString())
         if (page > 0) builder.addQueryParameter("p", page.toString())
         return builder.build().toString()
+    }
+
+    /** Official E-Hentai Community Toplists overview page (`toplist.php`, all 6 non-gallery boards). */
+    fun toplistOverviewUrl(): String {
+        val cfg = configProvider()
+        val hostBase = cfg.baseUrlOverride?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+            ?: "https://e-hentai.org"
+        return "$hostBase/toplist.php"
     }
 
     fun torrentsUrl(gid: Long, token: String): String =
@@ -144,9 +161,16 @@ class EhUrlBuilder(
 
     fun uconfigUrl(): String = "${baseUrl()}/uconfig.php"
 
-    fun favoritesUrl(favcat: Int? = null, keyword: String = "", nextCursor: String? = null): String {
+    fun myTagsUrl(): String = "${baseUrl()}/mytags"
+
+    fun favoritesUrl(
+        favcat: Int? = null,
+        keyword: String = "",
+        nextCursor: String? = null,
+        sortOrder: FavoritesSortOrder? = null,
+    ): String {
         val builder = "${baseUrl()}/favorites.php".toHttpUrl().newBuilder()
-        builder.addQueryParameter("inline_set", "dm_e")
+        builder.addQueryParameter("inline_set", sortOrder?.inlineSet ?: "dm_e")
         if (favcat != null && favcat in 0..9) {
             builder.addQueryParameter("favcat", favcat.toString())
         }

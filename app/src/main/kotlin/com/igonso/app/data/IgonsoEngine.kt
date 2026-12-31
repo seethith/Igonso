@@ -24,6 +24,8 @@ import com.igonso.app.service.IgonsoDownloadService
 import com.igonso.eh.model.EhAuthCookie
 import com.igonso.eh.model.EhNetworkConfig
 import com.igonso.eh.model.EhRoutingMode
+import com.igonso.eh.model.GallerySummary
+import com.igonso.eh.model.GalleryTag
 import com.igonso.eh.model.PageTokenEntry
 import com.igonso.eh.model.SpriteRegion
 import com.igonso.eh.network.EhBuiltinHosts
@@ -140,6 +142,58 @@ class IgonsoEngine(context: Context) {
     val apiClient = EhApiClient(transport)
     val tagTranslator = EhTagTranslator()
 
+    private data class GDataTagSnapshot(
+        val tags: List<GalleryTag>,
+        val language: String,
+        val titleJpn: String,
+    )
+
+    private val gdataTagCache = LruCache<Long, GDataTagSnapshot>(500)
+
+    /**
+     * Enriches tagless list rows (such as E-Hentai `toplist.php` compact rows) via free official
+     * `api.php` `gdata` batch queries (0 Image Limits consumed) when local tag filtering is active.
+     */
+    suspend fun enrichGalleryTagsIfNeeded(
+        items: List<GallerySummary>,
+        forceEnrichTagless: Boolean,
+    ): List<GallerySummary> {
+        if (!forceEnrichTagless || items.isEmpty()) return items
+        val missingNetwork = ArrayList<Pair<Long, String>>()
+        for (item in items) {
+            if (item.tags.isEmpty() && gdataTagCache.get(item.gid) == null && item.token.isNotBlank()) {
+                missingNetwork.add(item.gid to item.token)
+            }
+        }
+        if (missingNetwork.isNotEmpty()) {
+            val fetched = runCatching { apiClient.fetchGDataBatch(missingNetwork) }.getOrNull().orEmpty()
+            for (g in fetched) {
+                if (g.tags.isNotEmpty() || g.language.isNotBlank() || g.titleJpn.isNotBlank()) {
+                    gdataTagCache.put(g.gid, GDataTagSnapshot(g.tags, g.language, g.titleJpn))
+                }
+            }
+        }
+        var changed = false
+        val merged = items.map { item ->
+            if (item.tags.isNotEmpty()) {
+                item
+            } else {
+                val cached = gdataTagCache.get(item.gid)
+                if (cached != null) {
+                    changed = true
+                    item.copy(
+                        tags = cached.tags,
+                        language = item.language.ifBlank { cached.language },
+                        titleJpn = item.titleJpn.ifBlank { cached.titleJpn },
+                    )
+                } else {
+                    item
+                }
+            }
+        }
+        return if (changed) merged else items
+    }
+
     private val tagDbFile = File(appContext.filesDir, "ehtag_db_text.json")
     private val readerCacheDir = File(appContext.cacheDir, "eh_reader_pages").apply { mkdirs() }
     private val coverCacheDir = File(appContext.cacheDir, "eh_covers").apply { mkdirs() }
@@ -149,6 +203,10 @@ class IgonsoEngine(context: Context) {
     /** Hook invoked when a background prefetched page finishes decoding, so Reader UI updates silently. */
     @Volatile
     var onPrefetchedPageReady: ((gid: Long, pageIndex: Int, media: DecodedReaderMedia) -> Unit)? = null
+
+    /** Hook invoked when Stage 1 showpage/HTML metadata resolves exact page dimensions (eliminates Webtoon jump!). */
+    @Volatile
+    var onPageDimensionsResolved: ((gid: Long, pageIndex: Int, width: Int, height: Int) -> Unit)? = null
 
     /** Optional hook invoked when global 509 quota or IP Ban trips so UI can notify the user cleanly. */
     @Volatile
@@ -181,6 +239,12 @@ class IgonsoEngine(context: Context) {
                 runCatching { downloadManager.pauseAllWithReason(msg) }
                 runCatching { onQuotaOrBanTriggered?.invoke(msg) }
             }
+        },
+        externalLocalFileProvider = { gid, pageIndex ->
+            downloadManager.getDownloadedPageFile(gid, pageIndex)
+        },
+        onPageDimensionsResolved = { gid, pageIndex, width, height ->
+            onPageDimensionsResolved?.invoke(gid, pageIndex, width, height)
         },
     )
 
@@ -271,6 +335,9 @@ class IgonsoEngine(context: Context) {
                                     apiClient.multiIpRacer.evictAll()
                                     readerPipeline.resetOriginGpCircuit()
                                     readerPipeline.resetQuotaAndBanCircuits()
+                                    // Network transport switched (e.g. Wi-Fi <-> Cellular): clear ISP-specific H@H cooldowns!
+                                    hathHealth.clear()
+                                    hathHealthFile.delete()
                                 }
                             }
                             scheduleSilentIpWarmup(delayMs = 1_200L)
@@ -348,7 +415,13 @@ class IgonsoEngine(context: Context) {
             targetHosts = targetHosts,
             replaceExistingForVerifiedHosts = replaceVerifiedHosts,
         )
-        lastDynamicIpRefreshMs.set(now)
+        val totalVerified = verified.values.sumOf { it.size }
+        // If discovery yielded 0 verified IPs (e.g. domestic DoH returned poisoned IPs), only cool
+        // down for 1 hour instead of locking out self-healing for a full 24 hours!
+        lastDynamicIpRefreshMs.set(
+            if (totalVerified > 0) now
+            else now - (DYNAMIC_IP_REFRESH_INTERVAL_MS - DYNAMIC_IP_EMPTY_RETRY_MS).coerceAtLeast(0L)
+        )
         val snapshot = EhBuiltinHosts.snapshotDynamicIps()
         if (snapshot.isNotEmpty()) {
             dynamicIpPoolStore.write(
@@ -359,7 +432,7 @@ class IgonsoEngine(context: Context) {
                 )
             )
         }
-        verified.values.sumOf { it.size }
+        totalVerified
     }
 
     // LruCache for covers & cropped sprite previews (dynamically sized, never double-stores raw sheets)
@@ -468,25 +541,30 @@ class IgonsoEngine(context: Context) {
         }
         val decoderKey = "${file.absolutePath}|$mod"
         val fileLock = regionFileLocks[(decoderKey.hashCode() and 0x7FFFFFFF) % regionFileLocks.size]
-        val decoded = synchronized(fileLock) {
-            regionTileCache.get(key)?.takeIf { !it.isRecycled }?.let { return@synchronized it }
-            val lease = regionDecoderPool.acquire(decoderKey) ?: run {
-                val created = runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        BitmapRegionDecoder.newInstance(file.absolutePath)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        BitmapRegionDecoder.newInstance(file.absolutePath, false)
-                    }
-                }.getOrNull() ?: return@synchronized null
-                regionDecoderPool.putAndAcquire(decoderKey, created)
+        readerPipeline.protectCachedFile(file)
+        val decoded = try {
+            synchronized(fileLock) {
+                regionTileCache.get(key)?.takeIf { !it.isRecycled }?.let { return@synchronized it }
+                val lease = regionDecoderPool.acquire(decoderKey) ?: run {
+                    val created = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            BitmapRegionDecoder.newInstance(file.absolutePath)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            BitmapRegionDecoder.newInstance(file.absolutePath, false)
+                        }
+                    }.getOrNull() ?: return@synchronized null
+                    regionDecoderPool.putAndAcquire(decoderKey, created)
+                }
+                lease.use { leased ->
+                    runCatching {
+                        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
+                        leased.value.decodeRegion(rect, opts)
+                    }.getOrNull()
+                }
             }
-            lease.use { leased ->
-                runCatching {
-                    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
-                    leased.value.decodeRegion(rect, opts)
-                }.getOrNull()
-            }
+        } finally {
+            readerPipeline.unprotectCachedFile(file)
         }
         if (decoded != null && !decoded.isRecycled) {
             regionTileCache.put(key, decoded)
@@ -568,8 +646,9 @@ class IgonsoEngine(context: Context) {
             settings.clearBrowseSnapshot()
         }
         if (prev.routingMode != config.routingMode) {
-            // Avoid direct-ISP blacklisted H@H clusters carrying over into proxy mode (and vice versa)
+            // Avoid direct-ISP blacklisted H@H clusters carrying over into proxy mode (both RAM & disk!)
             hathHealth.clear()
+            persistExecutor.execute { runCatching { hathHealthFile.delete() } }
         }
     }
 
@@ -1095,7 +1174,13 @@ class IgonsoEngine(context: Context) {
             var bytes: ByteArray? = null
             repeat(2) {
                 if (bytes != null) return@repeat
-                val candidate = runCatching { apiClient.fetchCoverBytes(url) }.getOrNull()
+                val candidate = try {
+                    apiClient.fetchCoverBytes(url)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
                 if (candidate != null && candidate.size > 64) {
                     bytes = candidate
                 }
@@ -1149,6 +1234,7 @@ class IgonsoEngine(context: Context) {
         private const val TALL_WEBTOON_RATIO = 2.5f
         private const val IP_WARMUP_MIN_INTERVAL_MS = 5L * 60L * 1_000L
         private const val DYNAMIC_IP_REFRESH_INTERVAL_MS = 24L * 60L * 60L * 1_000L
+        private const val DYNAMIC_IP_EMPTY_RETRY_MS = 60L * 60L * 1_000L
         private const val DYNAMIC_IP_TTL_MS = 14L * 24L * 60L * 60L * 1_000L
     }
 }

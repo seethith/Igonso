@@ -1,5 +1,6 @@
 package com.igonso.eh.pipeline
 
+import com.igonso.eh.model.EhRoutingMode
 import com.igonso.eh.model.GalleryDetail
 import com.igonso.eh.model.PageTokenEntry
 import com.igonso.eh.model.ResolvedPageSource
@@ -18,14 +19,18 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -109,12 +114,24 @@ class EhReaderPipeline(
     private val maxDiskCacheBytes: Long = 256L * 1024L * 1024L,
     private val onPageCachedToDisk: (suspend (gid: Long, pageIndex: Int, file: File) -> Unit)? = null,
     private val onQuotaOrBanDetected: ((Throwable) -> Unit)? = null,
+    private val externalLocalFileProvider: ((gid: Long, pageIndex: Int) -> File?)? = null,
+    private val onPageDimensionsResolved: ((gid: Long, pageIndex: Int, width: Int, height: Int) -> Unit)? = null,
     private val fetcher: EhBodyStallFetcher = EhBodyStallFetcher(
         clientProvider = { apiClient.transport.hathClient },
+        urlClientProvider = { url -> apiClient.transport.imageClientForUrl(url) },
     ),
 ) {
     private data class PageKey(val gid: Long, val pageIndex: Int)
     private data class CachedMeta(val source: ResolvedPageSource, val cachedAtMs: Long)
+    private data class FocusContext(
+        val gid: Long,
+        val galleryToken: String,
+        val currentPage: Int,
+        val totalPages: Int,
+        val lowQuotaMode: Boolean,
+        val prefetchCountOverride: Int?,
+        val direction: Int,
+    )
 
     private sealed interface DelayedRaceOutcome {
         data class Winner(
@@ -147,11 +164,22 @@ class EhReaderPipeline(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val visibleTracker = EhVisibleRequestTracker()
-    private val scheduler = EhNetworkScheduler(totalNetworkConcurrency, backgroundNetworkConcurrency)
+    private val scheduler = EhNetworkScheduler(
+        totalConcurrency = totalNetworkConcurrency,
+        initialBackgroundConcurrency = backgroundNetworkConcurrency,
+        yieldBackgroundOnVisibleProvider = {
+            apiClient.transport.config.routingMode == EhRoutingMode.DIRECT_DOH
+        },
+    )
+    private val nlSwitchSemaphore = Semaphore(2)
     private val inFlight = EhInFlightRegistry<PageKey, EhPageLoadResult>(
         scope = scope,
         visibleTracker = visibleTracker,
         onPromotedToVisible = { scheduler.notifyPriorityChanged() },
+        onVisibleIdle = {
+            scheduler.notifyPriorityChanged()
+            resumePreemptedPrefetchesIfIdle()
+        },
     )
 
     private val galleryIndices = ConcurrentHashMap<Long, GalleryIndexState>()
@@ -159,6 +187,16 @@ class EhReaderPipeline(
     private val metaResolveMutexes = Array(64) { Mutex() }
     @Volatile
     private var metaLookaheadJob: kotlinx.coroutines.Job? = null
+    @Volatile
+    private var prefetchDebounceJob: kotlinx.coroutines.Job? = null
+    @Volatile
+    private var lastFocusContext: FocusContext? = null
+    private val lastFocusTimestampMs = AtomicLong(0L)
+    private val preemptedPrefetchKeys = ConcurrentHashMap.newKeySet<PageKey>()
+    private val diskTrimLock = Any()
+    private val protectedDiskFiles = ConcurrentHashMap<String, AtomicInteger>()
+    // In-memory LRU access timestamps so reading cached pages NEVER mutates file.lastModified() and invalidates RAM caches!
+    private val diskAccessTimesMs = ConcurrentHashMap<String, Long>()
     // Cross-click memory so manual "nl 换线重试" remembers previously failed nl tokens & nodes!
     private val pageFailedNls = ConcurrentHashMap<PageKey, MutableSet<String>>()
     private val pageFailedNodes = ConcurrentHashMap<PageKey, MutableSet<String>>()
@@ -281,10 +319,7 @@ class EhReaderPipeline(
     fun getCachedPageFile(gid: Long, pageIndex: Int): File? {
         val file = diskFileFor(gid, pageIndex)
         if (!file.exists() || file.length() <= 64L) return null
-        val now = System.currentTimeMillis()
-        if (now - file.lastModified() > LRU_TOUCH_INTERVAL_MS) {
-            runCatching { file.setLastModified(now) }
-        }
+        diskAccessTimesMs[file.absolutePath] = System.currentTimeMillis()
         return file
     }
 
@@ -369,13 +404,22 @@ class EhReaderPipeline(
         pageIndex: Int,
         forceReloadWithNl: Boolean = false,
         onStatus: ((String) -> Unit)? = null,
+        onProgress: EhProgressListener? = null,
     ): EhPageLoadResult {
         if (forceReloadWithNl) {
             diskFileFor(gid, pageIndex).delete()
         }
         return try {
             withTimeout(visibleLoadDeadlineMs) {
-                loadPage(gid, galleryToken, pageIndex, EhRequestPriority.VISIBLE, forceReloadWithNl, onStatus)
+                loadPage(
+                    gid = gid,
+                    galleryToken = galleryToken,
+                    pageIndex = pageIndex,
+                    priority = EhRequestPriority.VISIBLE,
+                    forceReloadWithNl = forceReloadWithNl,
+                    onStatus = onStatus,
+                    onProgress = onProgress,
+                )
             }
         } catch (te: TimeoutCancellationException) {
             // Convert timeout to a regular EhException so callers never mistake it for user/scroll cancellation!
@@ -465,27 +509,80 @@ class EhReaderPipeline(
         }
     }
 
+    fun cachedPageTokens(gid: Long): List<PageTokenEntry> =
+        galleryIndices[gid]?.tokens?.values?.sortedBy { it.pageIndex }.orEmpty()
+
     fun onPageFocused(
         gid: Long,
         galleryToken: String,
         currentPage: Int,
         totalPages: Int,
         lowQuotaMode: Boolean = false,
+        prefetchCountOverride: Int? = null,
     ) {
-        val effectiveImagePrefetch = if (lowQuotaMode) 1 else imagePrefetchCount
-        val keepRange = (currentPage - 1)..(currentPage + effectiveImagePrefetch)
+        val prevCtx = lastFocusContext
+        val direction = when {
+            prevCtx != null && prevCtx.gid == gid && currentPage < prevCtx.currentPage -> -1
+            prevCtx != null && prevCtx.gid == gid && currentPage > prevCtx.currentPage -> 1
+            prevCtx != null && prevCtx.gid == gid -> prevCtx.direction
+            else -> 1
+        }
+        val focusCtx = FocusContext(
+            gid = gid,
+            galleryToken = galleryToken,
+            currentPage = currentPage,
+            totalPages = totalPages,
+            lowQuotaMode = lowQuotaMode,
+            prefetchCountOverride = prefetchCountOverride,
+            direction = direction,
+        )
+        lastFocusContext = focusCtx
+
+        val requested = prefetchCountOverride?.coerceIn(0, 6) ?: imagePrefetchCount
+        val effectiveImagePrefetch = if (lowQuotaMode) requested.coerceAtMost(1) else requested
+        val keepRange = if (direction < 0) {
+            (currentPage - effectiveImagePrefetch)..(currentPage + 1)
+        } else {
+            (currentPage - 1)..(currentPage + effectiveImagePrefetch)
+        }
         inFlight.cancelPrefetchMatching { key ->
             key.gid != gid || key.pageIndex !in keepRange
         }
+        preemptedPrefetchKeys.removeIf { key -> key.gid != gid || key.pageIndex !in keepRange }
         if (isQuotaCircuitOpen() || isIpBanCircuitOpen()) return
 
-        val metaEnd = (currentPage + metaLookaheadCount).coerceAtMost(totalPages)
+        // Rapid-flip debounce: if user is scrubbing pages (<400ms since last flip), wait 200ms before
+        // kicking off metadata/image prefetch so intermediate pages don't waste requests or Image Limits.
+        val nowMs = System.currentTimeMillis()
+        val prevTs = lastFocusTimestampMs.getAndSet(nowMs)
+        val isRapidScrub = prevCtx != null && prevCtx.gid == gid && prevCtx.currentPage != currentPage &&
+            (nowMs - prevTs) in 0L until RAPID_FLIP_WINDOW_MS
+
+        prefetchDebounceJob?.cancel()
+        prefetchDebounceJob = scope.launch {
+            if (isRapidScrub) {
+                delay(RAPID_FLIP_DEBOUNCE_MS)
+            }
+            if (lastFocusContext != focusCtx) return@launch
+            launchDirectionAwarePrefetch(focusCtx, effectiveImagePrefetch)
+        }
+    }
+
+    private fun launchDirectionAwarePrefetch(ctx: FocusContext, effectiveImagePrefetch: Int) {
+        if (isQuotaCircuitOpen() || isIpBanCircuitOpen()) return
+        val metaTargets = buildList {
+            for (step in 1..metaLookaheadCount) {
+                val p = ctx.currentPage + ctx.direction * step
+                if (p in 1..ctx.totalPages) add(p)
+            }
+        }
         metaLookaheadJob?.cancel()
-        if (currentPage + 1 <= metaEnd) {
+        if (metaTargets.isNotEmpty()) {
             metaLookaheadJob = scope.launch {
-                for (p in (currentPage + 1)..metaEnd) {
+                for (p in metaTargets) {
+                    if (findLocalPageFile(ctx.gid, p) != null) continue
                     try {
-                        ensureResolvedMeta(gid, galleryToken, p)
+                        ensureResolvedMeta(ctx.gid, ctx.galleryToken, p)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Throwable) {
@@ -494,39 +591,88 @@ class EhReaderPipeline(
             }
         }
 
-        val imgEnd = (currentPage + effectiveImagePrefetch).coerceAtMost(totalPages)
+        if (effectiveImagePrefetch <= 0) return
         val prefetchTargets = buildList {
-            for (p in (currentPage + 1)..imgEnd) add(p)
-            if (currentPage - 1 >= 1) add(currentPage - 1)
+            for (step in 1..effectiveImagePrefetch) {
+                val p = ctx.currentPage + ctx.direction * step
+                if (p in 1..ctx.totalPages) add(p)
+            }
+            val backNeighbor = ctx.currentPage - ctx.direction
+            if (backNeighbor in 1..ctx.totalPages) add(backNeighbor)
         }
         for (p in prefetchTargets) {
-            val existing = getCachedPageFile(gid, p)
-            if (existing != null) {
-                scope.launch {
-                    try {
-                        onPageCachedToDisk?.invoke(gid, p, existing)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                    }
-                }
-                continue
-            }
+            scheduleSinglePrefetch(ctx.gid, ctx.galleryToken, p)
+        }
+    }
+
+    private fun scheduleSinglePrefetch(gid: Long, galleryToken: String, pageIndex: Int) {
+        val existing = findLocalPageFile(gid, pageIndex)
+        if (existing != null) {
+            preemptedPrefetchKeys.remove(PageKey(gid, pageIndex))
             scope.launch {
                 try {
-                    val res = loadPage(gid, galleryToken, p, EhRequestPriority.PREFETCH, false, null)
-                    onPageCachedToDisk?.invoke(gid, p, res.file)
+                    onPageCachedToDisk?.invoke(gid, pageIndex, existing)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Throwable) {
                 }
             }
+            return
+        }
+        scope.launch {
+            try {
+                val res = loadPage(gid, galleryToken, pageIndex, EhRequestPriority.PREFETCH, false, null)
+                preemptedPrefetchKeys.remove(PageKey(gid, pageIndex))
+                onPageCachedToDisk?.invoke(gid, pageIndex, res.file)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: EhBackgroundPreempted) {
+                // Remember preempted prefetch so it automatically resumes as soon as visible loads go idle!
+                preemptedPrefetchKeys.add(PageKey(gid, pageIndex))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun resumePreemptedPrefetchesIfIdle() {
+        if (preemptedPrefetchKeys.isEmpty() || isQuotaCircuitOpen() || isIpBanCircuitOpen()) return
+        val ctx = lastFocusContext ?: return
+        val pending = preemptedPrefetchKeys
+            .filter { it.gid == ctx.gid }
+            .sortedBy { kotlin.math.abs(it.pageIndex - ctx.currentPage) }
+        for (key in pending) {
+            if (preemptedPrefetchKeys.remove(key)) {
+                scheduleSinglePrefetch(ctx.gid, ctx.galleryToken, key.pageIndex)
+            }
+        }
+    }
+
+    private fun findLocalPageFile(gid: Long, pageIndex: Int): File? {
+        val ext = runCatching { externalLocalFileProvider?.invoke(gid, pageIndex) }.getOrNull()
+        if (ext != null && ext.isFile && ext.length() > 64L) return ext
+        return getCachedPageFile(gid, pageIndex)
+    }
+
+    /** Marks a disk cache file as actively in use by an open BitmapRegionDecoder so LRU trim skips it. */
+    fun protectCachedFile(file: File) {
+        protectedDiskFiles.computeIfAbsent(file.absolutePath) { AtomicInteger(0) }.incrementAndGet()
+    }
+
+    fun unprotectCachedFile(file: File) {
+        val path = file.absolutePath
+        val counter = protectedDiskFiles[path] ?: return
+        if (counter.decrementAndGet() <= 0) {
+            protectedDiskFiles.remove(path, counter)
         }
     }
 
     fun cancelAllPrefetch() {
+        prefetchDebounceJob?.cancel()
+        prefetchDebounceJob = null
         metaLookaheadJob?.cancel()
         metaLookaheadJob = null
+        preemptedPrefetchKeys.clear()
+        lastFocusContext = null
         inFlight.cancelAllPrefetch()
     }
 
@@ -614,6 +760,7 @@ class EhReaderPipeline(
         priority: EhRequestPriority,
         forceReloadWithNl: Boolean,
         onStatus: ((String) -> Unit)?,
+        onProgress: EhProgressListener? = null,
         directDestFile: File? = null,
         protectedFromPrefetchCancel: Boolean = false,
     ): EhPageLoadResult {
@@ -651,6 +798,7 @@ class EhReaderPipeline(
             key = key,
             priority = priority,
             onStatus = onStatus,
+            onProgress = onProgress,
             protectedFromPrefetchCancel = protectedFromPrefetchCancel,
             bypassExisting = forceReloadWithNl,
         ) { handle ->
@@ -740,8 +888,11 @@ class EhReaderPipeline(
                 val maxAttemptsForPriority = if (handle.isVisible) maxNetworkRetries else minOf(2, maxNetworkRetries)
                 if (networkAttempts > maxAttemptsForPriority) break
 
-                // Fast 0ms skip loop for known dead clusters / Client IDs (separate budget!)
-                while (proactiveSkips < maxProactiveSkips) {
+                // Fast skip loop for known dead clusters / Client IDs:
+                // Cap background PREFETCH at 2 skips (foreground at min(5, maxProactiveSkips)) so
+                // concurrent prefetch pages never hammer E-Hentai with serial full HTML `/s/?nl=` storms!
+                val skipBudget = if (handle.isVisible) minOf(5, maxProactiveSkips) else minOf(2, maxProactiveSkips)
+                while (proactiveSkips < skipBudget) {
                     val curKey = apiClient.transport.hathHealth.nodeKeyFor(source.imageUrl)
                     val skipNl = source.reloadNl
                     val isBad = curKey in triedNodeKeys ||
@@ -830,10 +981,12 @@ class EhReaderPipeline(
                     else "正在连接节点 ${activeNodeKey.substringBefore('.')} (第 ${networkAttempts + 1} 试)..."
                 )
 
-                // For VISIBLE pages on the first attempt, use 2.2s delayed hedged rescue:
-                // Healthy pages (<2.2s) send ZERO extra requests; stalled pages race a fresh `&nl=` node!
-                val allowDelayedRace = handle.isVisible &&
-                    visibleDelayedRaceMs > 0L &&
+                // On first attempt, run delayed-race wrapper for BOTH visible AND prefetch loads:
+                // - Visible pages get the 2.2s delayed hedged rescue immediately.
+                // - Prefetch loads do ZERO racing while background, BUT if the user flips to this
+                //   page mid-flight (`handle.promotedToVisible` completes), the race arms immediately
+                //   (zero wait if already stalled >= 2.2s)!
+                val allowDelayedRace = visibleDelayedRaceMs > 0L &&
                     networkAttempts == 0 &&
                     !useSlowAliveRescue &&
                     !nlCycleDetected &&
@@ -1262,6 +1415,9 @@ class EhReaderPipeline(
         handle: EhLoadHandle,
         onStatus: ((String) -> Unit)?,
     ): DelayedRaceOutcome {
+        // Measure elapsed download time ONLY after the network permit is actually acquired (prevents 0ms false
+        // double-racing when a PREFETCH request sat in the scheduler queue > 2.2s before promotion!).
+        val primaryNetworkStartedMs = AtomicLong(0L)
         val primaryBytes = AtomicLong(0L)
         val primaryContentLen = AtomicLong(-1L)
         val primaryElapsed = AtomicLong(0L)
@@ -1274,10 +1430,14 @@ class EhReaderPipeline(
                         pageIndex = pageIndex,
                         handle = handle,
                         attemptIndex = 0,
+                        onPermitAcquired = {
+                            primaryNetworkStartedMs.compareAndSet(0L, System.currentTimeMillis())
+                        },
                         onBodyProgress = { bytes, total, elapsed ->
                             primaryBytes.set(bytes)
                             primaryContentLen.set(total)
                             primaryElapsed.set(elapsed)
+                            handle.emitProgress(bytes, total, elapsed)
                         },
                     )
                 )
@@ -1290,7 +1450,39 @@ class EhReaderPipeline(
         var secondaryTask: Deferred<Result<EhDownloadedFile>>? = null
         var winnerFile: File? = null
         try {
-            val early = withTimeoutOrNull(visibleDelayedRaceMs) { primaryTask.await() }
+            // If started as PREFETCH, wait silently until EITHER primary finishes OR caller promotes to VISIBLE!
+            if (!handle.isVisible) {
+                val earlyPrefetch: Result<EhDownloadedFile>? = select {
+                    primaryTask.onAwait { it }
+                    handle.promotedToVisible.onAwait { null }
+                }
+                if (earlyPrefetch != null) {
+                    if (earlyPrefetch.isSuccess) {
+                        val win = earlyPrefetch.getOrThrow()
+                        winnerFile = win.file
+                        return DelayedRaceOutcome.Winner(
+                            file = win,
+                            source = primarySource,
+                            extraSwitches = 0,
+                            addedNls = emptyList(),
+                            triedNodes = emptySet(),
+                        )
+                    }
+                    throw checkNotNull(earlyPrefetch.exceptionOrNull())
+                }
+            }
+
+            // Now visibly focused: wait ONLY the remaining slice of [visibleDelayedRaceMs] since actual network start!
+            val netStart = primaryNetworkStartedMs.get()
+            val alreadyElapsedMs = if (netStart > 0L) (System.currentTimeMillis() - netStart).coerceAtLeast(0L) else 0L
+            val remainingRaceDelayMs = (visibleDelayedRaceMs - alreadyElapsedMs).coerceAtLeast(0L)
+            val early = if (remainingRaceDelayMs > 0L) {
+                withTimeoutOrNull(remainingRaceDelayMs) { primaryTask.await() }
+            } else if (primaryTask.isCompleted) {
+                primaryTask.await()
+            } else {
+                null
+            }
             if (early != null) {
                 if (early.isSuccess) {
                     val win = early.getOrThrow()
@@ -1376,7 +1568,19 @@ class EhReaderPipeline(
                     }
                     localTried.add(apiClient.transport.hathHealth.nodeKeyFor(alt.imageUrl))
                     secondarySourceRef.set(alt)
-                    Result.success(downloadSingle(alt, gid, pageIndex, handle, attemptIndex = 1, isRescueRace = true))
+                    Result.success(
+                        downloadSingle(
+                            source = alt,
+                            gid = gid,
+                            pageIndex = pageIndex,
+                            handle = handle,
+                            attemptIndex = 1,
+                            isRescueRace = true,
+                            onBodyProgress = { bytes, total, elapsed ->
+                                handle.emitProgress(bytes, total, elapsed)
+                            },
+                        )
+                    )
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
@@ -1394,6 +1598,23 @@ class EhReaderPipeline(
             if (firstResult.isSuccess) {
                 val win = firstResult.getOrThrow()
                 winnerFile = win.file
+                // If rescue node beat a stalled primary (>2.2s), penalize the slow primary in hathHealth
+                // so subsequent pages don't keep getting stuck on the same half-dead node!
+                if (!isPrimaryWinner) {
+                    val loserElapsed = primaryElapsed.get().coerceAtLeast(1L)
+                    val loserBytes = primaryBytes.get()
+                    val observedBps = if (loserBytes > 0L) (loserBytes * 1_000L) / loserElapsed else 0L
+                    apiClient.transport.hathHealth.recordBodyStall(
+                        primarySource.imageUrl,
+                        observedBps,
+                        reloadNl = primarySource.reloadNl,
+                    )
+                    rememberPageFailure(
+                        key,
+                        apiClient.transport.hathHealth.nodeKeyFor(primarySource.imageUrl),
+                        primarySource.reloadNl,
+                    )
+                }
                 // Truly non-blocking loser cleanup (tasks are owned by pipeline scope, not inner supervisorScope!)
                 cancelLoserAsync(otherTask, winnerFile)
                 val winSrc = if (isPrimaryWinner) primarySource else (secondarySourceRef.get() ?: primarySource)
@@ -1494,6 +1715,7 @@ class EhReaderPipeline(
         attemptIndex: Int,
         disableBodyStall: Boolean = false,
         isRescueRace: Boolean = false,
+        onPermitAcquired: (() -> Unit)? = null,
         onBodyProgress: ((bytesRead: Long, contentLength: Long, elapsedMs: Long) -> Unit)? = null,
     ): EhDownloadedFile {
         val referer = apiClient.urlBuilder.singlePageUrl(gid, source.ptoken, pageIndex)
@@ -1513,8 +1735,18 @@ class EhReaderPipeline(
             attemptIndex = attemptIndex,
             relaxWatchdogs = isOfficialFallbackEdge || attemptIndex >= 2 || disableBodyStall,
             disableBodyStall = disableBodyStall,
-            onBodyProgress = onBodyProgress,
+            onPermitAcquired = onPermitAcquired,
+            onBodyProgress = onBodyProgress ?: { bytes, total, elapsed ->
+                handle.emitProgress(bytes, total, elapsed)
+            },
         )
+    }
+
+    private fun prewarmImageHostDns(imageUrl: String) {
+        val host = imageUrl.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
+        if (host.isNotBlank()) {
+            apiClient.transport.dohDns.prewarmHostAsync(host)
+        }
     }
 
     private suspend fun switchHathNodeViaNl(
@@ -1522,7 +1754,7 @@ class EhReaderPipeline(
         galleryToken: String,
         current: ResolvedPageSource,
         nlChain: List<String>,
-    ): ResolvedPageSource {
+    ): ResolvedPageSource = nlSwitchSemaphore.withPermit {
         nlSwitches.incrementAndGet()
         val refreshed = try {
             apiClient.resolvePageSource(
@@ -1541,7 +1773,8 @@ class EhReaderPipeline(
         }
         harvestNeighborPtokens(gid, galleryToken, refreshed)
         putCachedMeta(PageKey(gid, current.pageIndex), refreshed)
-        return refreshed
+        prewarmImageHostDns(refreshed.imageUrl)
+        refreshed
     }
 
     suspend fun ensureResolvedMeta(
@@ -1550,15 +1783,22 @@ class EhReaderPipeline(
         pageIndex: Int,
     ): ResolvedPageSource {
         val key = PageKey(gid, pageIndex)
-        getFreshCachedMeta(key)?.let { return it }
+        getFreshCachedMeta(key)?.let {
+            prewarmImageHostDns(it.imageUrl)
+            return it
+        }
         val mutex = metaMutexFor(key)
         return mutex.withLock {
-            getFreshCachedMeta(key)?.let { return it }
+            getFreshCachedMeta(key)?.let {
+                prewarmImageHostDns(it.imageUrl)
+                return it
+            }
             try {
                 val ptoken = ensurePageToken(gid, galleryToken, pageIndex)
                 val resolved = apiClient.resolvePageSource(gid, ptoken, pageIndex, nlChain = emptyList())
                 harvestNeighborPtokens(gid, galleryToken, resolved)
                 putCachedMeta(key, resolved)
+                prewarmImageHostDns(resolved.imageUrl)
                 resolved
             } catch (quota: EhQuotaExceededException) {
                 quota509Errors.incrementAndGet()
@@ -1584,6 +1824,9 @@ class EhReaderPipeline(
             }
         }
         resolvedMetaCache[key] = CachedMeta(source, now)
+        if (source.width > 0 && source.height > 0) {
+            runCatching { onPageDimensionsResolved?.invoke(key.gid, key.pageIndex, source.width, source.height) }
+        }
     }
 
     private fun trimGalleryIndicesIfNeeded() {
@@ -1685,15 +1928,27 @@ class EhReaderPipeline(
 
     private fun maybeTrimDiskCache() {
         if (diskTrimCounter.incrementAndGet() % 20 != 0) return
-        val files = cacheDir.listFiles { f -> f.isFile && f.name.endsWith(".img") } ?: return
-        var total = files.sumOf { it.length() }
-        if (total <= maxDiskCacheBytes) return
-        val sorted = files.sortedBy { it.lastModified() }
-        val target = (maxDiskCacheBytes * 0.8).toLong()
-        for (file in sorted) {
-            if (total <= target) break
-            val len = file.length()
-            if (file.delete()) total -= len
+        synchronized(diskTrimLock) {
+            val files = cacheDir.listFiles { f -> f.isFile && f.name.endsWith(".img") } ?: return
+            var total = files.sumOf { it.length() }
+            if (total <= maxDiskCacheBytes) return
+            val now = System.currentTimeMillis()
+            val sorted = files.sortedBy { f ->
+                maxOf(f.lastModified(), diskAccessTimesMs[f.absolutePath] ?: 0L)
+            }
+            val target = (maxDiskCacheBytes * 0.8).toLong()
+            for (file in sorted) {
+                if (total <= target) break
+                // Never evict actively decoded files or freshly accessed/written pages!
+                if ((protectedDiskFiles[file.absolutePath]?.get() ?: 0) > 0) continue
+                val lastUsed = maxOf(file.lastModified(), diskAccessTimesMs[file.absolutePath] ?: 0L)
+                if (now - lastUsed < ACTIVE_FILE_TRIM_GRACE_MS) continue
+                val len = file.length()
+                if (file.delete()) {
+                    diskAccessTimesMs.remove(file.absolutePath)
+                    total -= len
+                }
+            }
         }
     }
 
@@ -1705,6 +1960,9 @@ class EhReaderPipeline(
         private const val IP_BAN_CIRCUIT_MS = 5L * 60L * 1_000L
         private const val HEALTHY_STREAM_SKIP_RACE_BPS = 256L * 1024L
         private const val LRU_TOUCH_INTERVAL_MS = 60_000L
+        private const val RAPID_FLIP_WINDOW_MS = 400L
+        private const val RAPID_FLIP_DEBOUNCE_MS = 200L
+        private const val ACTIVE_FILE_TRIM_GRACE_MS = 30_000L
         private const val MAX_GALLERY_INDICES = 64
         private const val MAX_RESOLVED_META_ENTRIES = 512
         private const val MAX_FAILED_TRACK_ENTRIES = 256

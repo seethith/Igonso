@@ -49,6 +49,8 @@ class EhTagTranslator {
     private val entries = ConcurrentHashMap<String, IndexedTag>()
     @Volatile
     private var searchSnapshot: List<IndexedTag> = emptyList()
+    @Volatile
+    private var exactLookupIndex: Map<String, List<EhTagSuggestion>> = emptyMap()
 
     init {
         seedBuiltinTags()
@@ -71,6 +73,27 @@ class EhTagTranslator {
 
     fun explainTag(namespace: String, rawName: String): String =
         lookupTag(namespace, rawName)?.intro.orEmpty()
+
+    /**
+     * O(1) exact reverse lookup by Chinese name (ignoring gender/decoration symbols like `♂`/`♀`
+     * and supporting slash-separated synonyms like `耽美/BL`) or English raw tag name.
+     */
+    fun findExactByZhOrRaw(query: String, namespaceFilter: String? = null): List<EhTagSuggestion> {
+        val cleaned = normalizeZhMatchKey(query)
+        if (cleaned.isEmpty()) return emptyList()
+        val nsFilter = namespaceFilter?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val hits = exactLookupIndex[cleaned].orEmpty()
+        return if (nsFilter == null) hits else hits.filter { it.namespace == nsFilter }
+    }
+
+    private fun normalizeZhMatchKey(raw: String): String =
+        raw.trim()
+            .replace("♂", "")
+            .replace("♀", "")
+            .replace("\"", "")
+            .removeSuffix("$")
+            .trim()
+            .lowercase()
 
     /** Loads official EhTagTranslation `db.text.json` format (`data: [{namespace, data: {tag: {name, intro}}}]`). */
     fun loadEhTagDatabaseJson(reader: Reader, gson: Gson = Gson()): Int {
@@ -188,7 +211,33 @@ class EhTagTranslator {
     }
 
     private fun rebuildSearchSnapshot() {
-        searchSnapshot = entries.values.toList()
+        val list = entries.values.toList()
+        val reverse = HashMap<String, MutableList<EhTagSuggestion>>(list.size * 2)
+        val comparator = compareBy<EhTagSuggestion>(
+            { namespaceRank(it.namespace) },
+            { it.rawName.length },
+            { it.rawName },
+        )
+        fun indexKey(key: String, sug: EhTagSuggestion) {
+            if (key.isEmpty()) return
+            val bucket = reverse.getOrPut(key) { ArrayList(2) }
+            if (bucket.none { it.namespace == sug.namespace && it.rawName == sug.rawName }) {
+                bucket.add(sug)
+            }
+        }
+        for (idx in list) {
+            val sug = idx.suggestion
+            indexKey(idx.rawLower, sug)
+            indexKey(idx.fullLower, sug)
+            val zhNorm = normalizeZhMatchKey(idx.zhLower)
+            indexKey(zhNorm, sug)
+            if ('/' in zhNorm) {
+                zhNorm.split('/').forEach { part -> indexKey(part.trim(), sug) }
+            }
+        }
+        reverse.values.forEach { if (it.size > 1) it.sortWith(comparator) }
+        exactLookupIndex = reverse
+        searchSnapshot = list
     }
 
     private fun seedBuiltinTags() {
@@ -274,8 +323,13 @@ class EhTagTranslator {
             listOf("female", "netorare", "NTR", "伴侣被夺向剧情（雷区常用屏蔽项）"),
             listOf("female", "guro", "猎奇/血腥", "极端暴力猎奇内容（常用屏蔽项）"),
             listOf("female", "scat", "排泄物", "重口排泄内容（常用屏蔽项）"),
+            listOf("female", "females only", "纯女性", "作品中仅出现女性角色"),
+            listOf("female", "futanari", "扶她", "同时具有男女生理特征的角色"),
+            listOf("female", "furry", "雌性兽人", "拟人化动物女性角色"),
+            listOf("female", "rape", "强暴", "非自愿强迫剧情"),
             // Male
             listOf("male", "sole male", "单男主", "作品中仅有一位主要男性角色"),
+            listOf("male", "males only", "纯男性", "作品中仅出现男性角色"),
             listOf("male", "yaoi", "耽美/BL", "男性之间的恋爱互动"),
             listOf("male", "crossdressing", "伪娘/女装", "男性穿女装"),
             listOf("male", "tomgirl", "可爱男孩子", "外貌偏女性化的少年"),
@@ -283,8 +337,14 @@ class EhTagTranslator {
             listOf("male", "bbm", "胖大叔", "体型丰腴的男性角色"),
             listOf("male", "dilf", "成熟大叔", "成熟男性角色"),
             listOf("male", "glasses", "眼镜男", "佩戴眼镜的男性角色"),
+            listOf("male", "furry", "雄性兽人", "拟人化动物男性角色"),
+            listOf("male", "guro", "男性猎奇", "含男性角色的猎奇血腥内容"),
+            listOf("male", "rape", "男性被强暴", "男性遭遇非自愿强迫剧情"),
             // Mixed
             listOf("mixed", "vanilla", "纯爱", "两情相悦、温馨甜蜜向"),
+            listOf("mixed", "guro", "猎奇", "极端暴力血腥内容"),
+            listOf("mixed", "scat", "排泄物", "重口排泄内容"),
+            listOf("other", "furry", "兽人", "拟人化动物角色"),
             listOf("mixed", "group", "多人", "三人及以上互动"),
             listOf("mixed", "ffm threesome", "两女一男", "两位女性与一位男性"),
             listOf("mixed", "mmf threesome", "两男一女", "两位男性与一位女性"),

@@ -369,4 +369,103 @@ class EhV060OverhaulTest {
         val suggestions = translator.suggest("测试自定义", limit = 5)
         assertTrue(suggestions.any { it.rawName == "custom_test_tag" })
     }
+
+    @Test
+    fun `html parser extracts all non-gallery community toplists across periods`() {
+        val sampleHtml = """
+            <html><body><div class="ido">
+              <div class="dc">
+                <h2>Uploader Toplists</h2>
+                <div class="tdo">
+                  <h3><a href="https://e-hentai.org/toplist.php?tl=25">Yesterday</a></h3>
+                  <div class="tde"><a href="https://e-hentai.org/uploader/nasu">nasu</a></div>
+                  <div class="tde"><a href="https://e-hentai.org/uploader/Pillpug">Pillpug</a></div>
+                </div>
+                <div class="tdo">
+                  <h3><a href="https://e-hentai.org/toplist.php?tl=23">Past Month</a></h3>
+                  <div class="tde"><a href="https://e-hentai.org/uploader/baiheyyds2024">baiheyyds2024</a></div>
+                </div>
+              </div>
+              <div class="dc">
+                <h2>Cleanup Toplists</h2>
+                <div class="tdo">
+                  <h3><a href="https://e-hentai.org/toplist.php?tl=75">Yesterday</a></h3>
+                  <div class="tde">sarkur01</div>
+                </div>
+              </div>
+            </div></body></html>
+        """.trimIndent()
+        val parsed = EhHtmlParser.parseCommunityToplists(sampleHtml)
+        val uploadersYesterday = parsed.entriesFor(
+            com.igonso.eh.model.CommunityToplistCategory.UPLOADER,
+            com.igonso.eh.model.ToplistPeriod.YESTERDAY,
+        )
+        assertEquals(2, uploadersYesterday.size)
+        assertEquals("nasu", uploadersYesterday[0].name)
+        assertEquals("uploader:\"nasu\"", uploadersYesterday[0].uploaderQuery)
+        assertEquals("Pillpug", uploadersYesterday[1].name)
+
+        val cleanupYesterday = parsed.entriesFor(
+            com.igonso.eh.model.CommunityToplistCategory.CLEANUP,
+            com.igonso.eh.model.ToplistPeriod.YESTERDAY,
+        )
+        assertEquals(1, cleanupYesterday.size)
+        assertEquals("sarkur01", cleanupYesterday[0].name)
+
+        // Also verify real E-Hentai 4-column horizontal table layout (All-Time | Past Year | Past Month | Yesterday)
+        val tableHtml = """
+            <html><body><div class="ido">
+              <h2>Uploader Toplists</h2>
+              <table class="tt">
+                <tr>
+                  <th><a href="https://e-hentai.org/toplist.php?tl=21">All-Time</a></th>
+                  <th><a href="https://e-hentai.org/toplist.php?tl=22">Past Year</a></th>
+                  <th><a href="https://e-hentai.org/toplist.php?tl=23">Past Month</a></th>
+                  <th><a href="https://e-hentai.org/toplist.php?tl=25">Yesterday</a></th>
+                </tr>
+                <tr>
+                  <td><a href="https://e-hentai.org/uploader/topAll">topAll</a></td>
+                  <td><a href="https://e-hentai.org/uploader/topYear">topYear</a></td>
+                  <td><a href="https://e-hentai.org/uploader/topMonth">topMonth</a></td>
+                  <td><a href="https://e-hentai.org/uploader/topDay">topDay</a></td>
+                </tr>
+              </table>
+            </div></body></html>
+        """.trimIndent()
+        val parsedTable = EhHtmlParser.parseCommunityToplists(tableHtml)
+        assertEquals("topAll", parsedTable.entriesFor(com.igonso.eh.model.CommunityToplistCategory.UPLOADER, com.igonso.eh.model.ToplistPeriod.ALL_TIME).first().name)
+        assertEquals("topYear", parsedTable.entriesFor(com.igonso.eh.model.CommunityToplistCategory.UPLOADER, com.igonso.eh.model.ToplistPeriod.PAST_YEAR).first().name)
+        assertEquals("topMonth", parsedTable.entriesFor(com.igonso.eh.model.CommunityToplistCategory.UPLOADER, com.igonso.eh.model.ToplistPeriod.PAST_MONTH).first().name)
+        assertEquals("topDay", parsedTable.entriesFor(com.igonso.eh.model.CommunityToplistCategory.UPLOADER, com.igonso.eh.model.ToplistPeriod.YESTERDAY).first().name)
+    }
+
+    @Test
+    fun urlBuilderEmitsDateJumpRangeAndFavoritesSortOrder() {
+        val builder = EhUrlBuilder { EhNetworkConfig() }
+        val jumpUrl = builder.listUrl(
+            SearchQuery(
+                tab = SearchTab.FRONT,
+                keyword = "language:chinese$",
+                jump = "6m",
+            )
+        )
+        assertTrue("Expected jump=6m in $jumpUrl", jumpUrl.contains("jump=6m"))
+
+        val rangeUrl = builder.listUrl(
+            SearchQuery(
+                tab = SearchTab.FRONT,
+                range = 42,
+            )
+        )
+        assertTrue("Expected range=42 in $rangeUrl", rangeUrl.contains("range=42"))
+
+        val favSortUrl = builder.favoritesUrl(
+            favcat = 2,
+            keyword = "touhou",
+            sortOrder = com.igonso.eh.model.FavoritesSortOrder.BY_PUBLISHED,
+        )
+        assertTrue("Expected inline_set=fs_p in $favSortUrl", favSortUrl.contains("inline_set=fs_p"))
+        assertTrue("Expected favcat=2 in $favSortUrl", favSortUrl.contains("favcat=2"))
+        assertTrue("Expected f_search=touhou in $favSortUrl", favSortUrl.contains("f_search=touhou"))
+    }
 }

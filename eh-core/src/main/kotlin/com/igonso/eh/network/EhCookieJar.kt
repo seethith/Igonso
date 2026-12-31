@@ -110,6 +110,8 @@ class EhCookieJar(
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         if (!isEhAuthHost(url.host)) return emptyList()
+        // Never leak high-sensitivity E-Hentai auth cookies over cleartext HTTP (exempt local mock loopback only).
+        if (!url.isHttps && !isLoopbackHost(url.host)) return emptyList()
         val now = System.currentTimeMillis()
         val c = authCookie
         val result = mutableListOf<Cookie>()
@@ -117,12 +119,13 @@ class EhCookieJar(
             val safe = EhAuthCookie.sanitizeCookieValue(rawValue)
             if (safe.isBlank()) return
             runCatching {
-                Cookie.Builder()
+                val builder = Cookie.Builder()
                     .name(name)
                     .value(safe)
                     .domain(url.host)
                     .path("/")
-                    .build()
+                if (url.isHttps) builder.secure()
+                builder.build()
             }.getOrNull()?.let { result += it }
         }
         addCookie("nw", "1")
@@ -169,6 +172,11 @@ class EhCookieJar(
             h == "e-hentai.org" || h.endsWith(".e-hentai.org") -> "eh"
             else -> h
         }
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "localhost" || h == "127.0.0.1" || h == "::1"
     }
 
     private fun isExOrTestHost(host: String): Boolean {

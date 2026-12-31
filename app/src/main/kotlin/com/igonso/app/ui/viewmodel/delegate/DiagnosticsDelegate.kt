@@ -387,6 +387,13 @@ internal class DiagnosticsDelegate(
         _lab.update { it.copy(statusBanner = "已清空网络追踪日志") }
     }
 
+    fun resetHathNodeHealth() {
+        engine.transport.hathHealth.clear()
+        engine.transport.ipRanker.clear()
+        refreshLabTelemetry()
+        _lab.update { it.copy(statusBanner = "已重置 H@H 节点冷却表与 IP 测速排序") }
+    }
+
     fun clearAllCaches(onDone: (() -> Unit)? = null) {
         onClearAllCachesBeforeDisk()
         scope.launch {

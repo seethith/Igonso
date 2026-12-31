@@ -1,5 +1,8 @@
 package com.igonso.eh.protocol
 
+import com.igonso.eh.model.CommunityToplistCategory
+import com.igonso.eh.model.CommunityToplistEntry
+import com.igonso.eh.model.CommunityToplistOverview
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.FavoriteFolder
 import com.igonso.eh.model.FavoritesPage
@@ -14,6 +17,7 @@ import com.igonso.eh.model.ImageLimits
 import com.igonso.eh.model.PageTokenEntry
 import com.igonso.eh.model.ResolvedPageSource
 import com.igonso.eh.model.SpriteRegion
+import com.igonso.eh.model.ToplistPeriod
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
@@ -146,7 +150,11 @@ object EhHtmlParser {
                 val raw = tagEl.attr("title").ifBlank { tagEl.text() }.trim()
                 parseTagString(raw)
             }
-            val language = tags.firstOrNull { it.namespace == "language" && it.name != "translated" }?.name.orEmpty()
+            val language = tags.firstOrNull {
+                it.namespace == "language" &&
+                    !it.name.equals("translated", ignoreCase = true) &&
+                    !it.name.equals("rewrite", ignoreCase = true)
+            }?.name.orEmpty()
 
             items += GallerySummary(
                 gid = gid,
@@ -659,5 +667,329 @@ object EhHtmlParser {
         } else {
             GalleryTag("", raw.trim())
         }
+    }
+
+    /**
+     * Parses E-Hentai's official `toplist.php` overview page into all 6 non-gallery community
+     * leaderboards (Uploader, Tagging, Hentai@Home, EHTracker, Cleanup, Rating & Reviewing)
+     * across all 4 official periods (Yesterday, Past Month, Past Year, All-Time).
+     *
+     * Supports BOTH:
+     * 1. Live E-Hentai horizontal 4-column table layout (`<table class="tt">` / `<table>` where columns 0..3
+     *    are All-Time / Past Year / Past Month / Yesterday side-by-side)
+     * 2. Vertical per-period box layout (`div.tdo` + `div.tde`)
+     */
+    fun parseCommunityToplists(html: String): CommunityToplistOverview {
+        val doc = Jsoup.parse(html)
+        val result = linkedMapOf<CommunityToplistCategory, MutableMap<ToplistPeriod, MutableList<CommunityToplistEntry>>>()
+
+        fun addEntry(
+            cat: CommunityToplistCategory,
+            period: ToplistPeriod,
+            rawName: String,
+            href: String,
+            explicitRank: Int?,
+            detail: String,
+        ) {
+            if (href.contains("toplist.php", ignoreCase = true)) return
+            val trimmed = rawName.trim()
+            if (trimmed.isBlank() || isExactPeriodHeader(trimmed)) return
+            val cleanName = trimmed
+                .removePrefix("#")
+                .replace(Regex("^\\d+\\.?\\s*"), "")
+                .trim()
+            if (cleanName.isBlank()) return
+            val periodMap = result.getOrPut(cat) { linkedMapOf() }
+            val list = periodMap.getOrPut(period) { mutableListOf() }
+            if (list.any { it.name.equals(cleanName, ignoreCase = true) }) return
+            val rank = explicitRank ?: (list.size + 1)
+            val uploaderQuery = if (cat == CommunityToplistCategory.UPLOADER || href.contains("/uploader/", ignoreCase = true)) {
+                "uploader:\"$cleanName\""
+            } else null
+            list += CommunityToplistEntry(
+                rank = rank,
+                name = cleanName,
+                detail = detail,
+                uploaderQuery = uploaderQuery,
+            )
+        }
+
+        fun parseHorizontalMultiColumnTable(cat: CommunityToplistCategory, table: Element): Boolean {
+            val rows = table.select("tr")
+            if (rows.size < 2) return false
+            // Find the header row containing >= 2 period columns (e.g. All-Time / Past Year / Past Month / Yesterday)
+            var headerRowIdx = -1
+            var colToPeriod = emptyMap<Int, ToplistPeriod>()
+            for (rIdx in 0 until minOf(3, rows.size)) {
+                val cells = rows[rIdx].children().filter { it.tagName().equals("th", true) || it.tagName().equals("td", true) }
+                val mapping = linkedMapOf<Int, ToplistPeriod>()
+                cells.forEachIndexed { cIdx, cell ->
+                    val tlHref = cell.selectFirst("a[href*=toplist.php?tl=]")?.attr("href").orEmpty()
+                    val p = matchToplistPeriod(cell.text()) ?: matchToplistPeriodFromTlParam(tlHref)
+                    if (p != null) mapping[cIdx] = p
+                }
+                if (mapping.size >= 2) {
+                    headerRowIdx = rIdx
+                    colToPeriod = mapping
+                    break
+                }
+            }
+            if (headerRowIdx < 0 || colToPeriod.isEmpty()) return false
+
+            var parsedAny = false
+            for (rIdx in (headerRowIdx + 1) until rows.size) {
+                val cells = rows[rIdx].children().filter { it.tagName().equals("td", true) }
+                for ((cIdx, period) in colToPeriod) {
+                    val cell = cells.getOrNull(cIdx) ?: continue
+                    val items = cell.select("div.tde, div.tdd, p, li").ifEmpty { listOf(cell) }
+                    for (item in items) {
+                        val link = item.selectFirst("a")
+                        val href = link?.attr("href").orEmpty()
+                        val text = link?.text()?.trim()?.takeIf { it.isNotBlank() } ?: item.text().trim()
+                        if (text.isBlank()) continue
+                        val rankFromText = Regex("^#?(\\d+)\\b").find(item.text().trim())?.groupValues?.get(1)?.toIntOrNull()
+                        addEntry(cat, period, text, href, rankFromText, "")
+                        parsedAny = true
+                    }
+                }
+            }
+            return parsedAny
+        }
+
+        fun parseSectionContainer(cat: CommunityToplistCategory, container: Element) {
+            // Strategy A: Horizontal 4-column table(s) inside this section (real E-Hentai `toplist.php` layout!)
+            var foundInTables = false
+            for (table in container.select("table")) {
+                if (parseHorizontalMultiColumnTable(cat, table)) {
+                    foundInTables = true
+                }
+            }
+            if (foundInTables) return
+
+            // Strategy B: Vertical per-period boxes (`div.tdo` or `table` with 1 period each)
+            val boxes = container.select("div.tdo, table")
+            for (box in boxes) {
+                val headerEl = box.selectFirst("h2, h3, th, a[href*=toplist.php?tl=], div.tdh")
+                val period = matchToplistPeriod(headerEl?.text().orEmpty())
+                    ?: matchToplistPeriodFromTlParam(headerEl?.attr("href").orEmpty())
+                    ?: continue
+                val itemEls = box.select("div.tde, tr").ifEmpty { box.select("a") }
+                for (el in itemEls) {
+                    val link = if (el.tagName().equals("a", true)) el else el.selectFirst("a")
+                    val href = link?.attr("href").orEmpty()
+                    val rawName = link?.text()?.trim()?.takeIf { it.isNotBlank() }
+                        ?: el.select("td").getOrNull(1)?.text()?.trim()?.takeIf { it.isNotBlank() }
+                        ?: el.text().trim()
+                    val rank = el.selectFirst("td")?.text()?.trim()?.removePrefix("#")?.toIntOrNull()
+                        ?: Regex("^#?(\\d+)\\b").find(el.text().trim())?.groupValues?.get(1)?.toIntOrNull()
+                    val score = el.select("td").lastOrNull()?.text()?.trim()
+                        ?.takeIf { it != rawName && it != "#$rank" && it != "$rank" }
+                        .orEmpty()
+                    addEntry(cat, period, rawName, href, rank, score)
+                }
+            }
+        }
+
+        // Strategy 1: Grouped sections (`div.dc`)
+        for (section in doc.select("div.dc")) {
+            val heading = section.selectFirst("h1, h2, h3, div.tdh")?.text().orEmpty()
+            val cat = matchCommunityCategory(heading) ?: continue
+            parseSectionContainer(cat, section)
+        }
+
+        // Strategy 2: Walk ALL heading/label elements (`h1, h2, h3, div, th`) inside `div.ido` / `body`
+        if (result.isEmpty()) {
+            val root = doc.selectFirst("div.ido") ?: doc.body()
+            var currentCat: CommunityToplistCategory? = null
+            for (el in root.allElements) {
+                if (el == root) continue
+                val tag = el.tagName().lowercase()
+                if (tag == "h1" || tag == "h2" || tag == "h3" || (tag == "div" && el.ownText().contains("Toplist", ignoreCase = true))) {
+                    val text = el.ownText().ifBlank { el.text() }
+                    val matched = matchCommunityCategory(text)
+                    if (matched != null) {
+                        currentCat = matched
+                    } else if (text.contains("Gallery", ignoreCase = true)) {
+                        currentCat = null
+                    }
+                } else if (tag == "table" && currentCat != null) {
+                    parseHorizontalMultiColumnTable(currentCat, el)
+                }
+            }
+        }
+
+        // Strategy 3: Direct `a[href*="toplist.php?tl="]` anchor discovery (handles ANY wrapper DOM!)
+        if (result.isEmpty()) {
+            val tlRegex = Regex("toplist\\.php\\?tl=(\\d+)", RegexOption.IGNORE_CASE)
+            for (anchor in doc.select("a[href*=toplist.php?tl=]")) {
+                val tlCode = tlRegex.find(anchor.attr("href"))?.groupValues?.get(1)?.toIntOrNull() ?: continue
+                val (cat, period) = mapTlCodeToCommunity(tlCode) ?: continue
+                val parentTable = anchor.parents().firstOrNull { it.tagName().equals("table", true) }
+                if (parentTable != null && parseHorizontalMultiColumnTable(cat, parentTable)) continue
+                val parentBox = anchor.parent()?.parent() ?: continue
+                for (el in parentBox.select("div, tr, p, li, a")) {
+                    if (el == anchor) continue
+                    val link = if (el.tagName().equals("a", true)) el else el.selectFirst("a")
+                    val href = link?.attr("href").orEmpty()
+                    val text = link?.text()?.trim()?.takeIf { it.isNotBlank() } ?: el.ownText().trim()
+                    if (text.isNotBlank()) addEntry(cat, period, text, href, null, "")
+                }
+            }
+        }
+
+        return CommunityToplistOverview(
+            boards = result.mapValues { (_, pMap) -> pMap.mapValues { (_, list) -> list.toList() } }
+                .filterValues { it.isNotEmpty() },
+        )
+    }
+
+    /** Parses a single dedicated `toplist.php?tl=XX` community leaderboard page (top 50-200 ranked users). */
+    fun parseSingleCommunityToplist(
+        html: String,
+        category: CommunityToplistCategory,
+    ): List<CommunityToplistEntry> {
+        val doc = Jsoup.parse(html)
+        val entries = mutableListOf<CommunityToplistEntry>()
+        val seen = HashSet<String>()
+        val rows = doc.select("table tr")
+        for (row in rows) {
+            val cells = row.children().filter { it.tagName().equals("td", true) }
+            if (cells.isEmpty()) continue
+            val link = row.selectFirst("a[href]")
+            val href = link?.attr("href").orEmpty()
+            if (href.contains("toplist.php", ignoreCase = true)) continue
+
+            // Typical E-Hentai single toplist row: [rank, username (link or text), score/count]
+            val firstText = cells.getOrNull(0)?.text()?.trim().orEmpty()
+            val parsedRank = firstText.removePrefix("#").removeSuffix(".").toIntOrNull()
+            val nameCellText = link?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: cells.getOrNull(if (parsedRank != null) 1 else 0)?.text()?.trim().orEmpty()
+            val cleanName = nameCellText.removePrefix("#").replace(Regex("^\\d+\\.?\\s*"), "").trim()
+            if (cleanName.isBlank() || isExactPeriodHeader(cleanName)) continue
+            if (cleanName.equals("Rank", true) || cleanName.equals("User", true) || cleanName.equals("Name", true)) continue
+            if (!seen.add(cleanName.lowercase())) continue
+
+            val detail = cells.lastOrNull()?.text()?.trim()
+                ?.takeIf { it != firstText && it != nameCellText && it != cleanName }
+                .orEmpty()
+            val uploaderQuery = if (category == CommunityToplistCategory.UPLOADER || href.contains("/uploader/", ignoreCase = true)) {
+                "uploader:\"$cleanName\""
+            } else null
+
+            entries += CommunityToplistEntry(
+                rank = parsedRank ?: (entries.size + 1),
+                name = cleanName,
+                detail = detail,
+                uploaderQuery = uploaderQuery,
+            )
+        }
+        return entries
+    }
+
+    fun communityTlCode(category: CommunityToplistCategory, period: ToplistPeriod): Int {
+        val prefix = when (category) {
+            CommunityToplistCategory.UPLOADER -> 20
+            CommunityToplistCategory.TAGGING -> 30
+            CommunityToplistCategory.HATH -> 50
+            CommunityToplistCategory.EHTRACKER -> 60
+            CommunityToplistCategory.CLEANUP -> 70
+            CommunityToplistCategory.RATING -> 80
+        }
+        val suffix = when (period) {
+            ToplistPeriod.YESTERDAY -> 5
+            ToplistPeriod.PAST_MONTH -> 3
+            ToplistPeriod.PAST_YEAR -> 2
+            ToplistPeriod.ALL_TIME -> 1
+        }
+        return prefix + suffix
+    }
+
+    private fun matchCommunityCategory(raw: String): CommunityToplistCategory? =
+        CommunityToplistCategory.entries.firstOrNull { raw.contains(it.headerKeyword, ignoreCase = true) }
+
+    private fun matchToplistPeriodFromTlParam(href: String): ToplistPeriod? {
+        val tl = Regex("tl=(\\d+)").find(href)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        return when (tl % 10) {
+            5 -> ToplistPeriod.YESTERDAY
+            3 -> ToplistPeriod.PAST_MONTH
+            2 -> ToplistPeriod.PAST_YEAR
+            1 -> ToplistPeriod.ALL_TIME
+            else -> null
+        }
+    }
+
+    private fun mapTlCodeToCommunity(tlCode: Int): Pair<CommunityToplistCategory, ToplistPeriod>? {
+        val period = when (tlCode % 10) {
+            5 -> ToplistPeriod.YESTERDAY
+            3 -> ToplistPeriod.PAST_MONTH
+            2 -> ToplistPeriod.PAST_YEAR
+            1 -> ToplistPeriod.ALL_TIME
+            else -> return null
+        }
+        val cat = when (tlCode / 10) {
+            2 -> CommunityToplistCategory.UPLOADER
+            3 -> CommunityToplistCategory.TAGGING
+            5 -> CommunityToplistCategory.HATH
+            6 -> CommunityToplistCategory.EHTRACKER
+            7 -> CommunityToplistCategory.CLEANUP
+            8 -> CommunityToplistCategory.RATING
+            else -> return null
+        }
+        return cat to period
+    }
+
+    private fun isExactPeriodHeader(raw: String): Boolean {
+        val s = raw.trim().lowercase()
+        return s == "yesterday" || s == "past month" || s == "past year" ||
+            s == "all-time" || s == "all time" ||
+            s == "昨日" || s == "昨天" || s == "近一月" || s == "过去一个月" ||
+            s == "近一年" || s == "过去一年" || s == "总榜" || s == "所有时间"
+    }
+
+    private fun matchToplistPeriod(raw: String): ToplistPeriod? {
+        val s = raw.lowercase()
+        return when {
+            "yesterday" in s || "昨日" in s || "昨天" in s -> ToplistPeriod.YESTERDAY
+            "month" in s || "近一月" in s || "一个月" in s -> ToplistPeriod.PAST_MONTH
+            "year" in s || "近一年" in s || "一年" in s -> ToplistPeriod.PAST_YEAR
+            "all-time" in s || "all time" in s || "总榜" in s || "所有时间" in s -> ToplistPeriod.ALL_TIME
+            else -> null
+        }
+    }
+
+    /** Parses E-Hentai `mytags` HTML page into [com.igonso.eh.model.EhMyTagsPage]. */
+    fun parseMyTagsPage(html: String): com.igonso.eh.model.EhMyTagsPage {
+        val apiUid = Regex("""var\s+apiuid\s*=\s*(\d+)""").find(html)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        val apiKey = Regex("""var\s+apikey\s*=\s*["']([^"']+)["']""").find(html)?.groupValues?.get(1).orEmpty()
+        val doc = Jsoup.parse(html)
+        val entries = mutableListOf<com.igonso.eh.model.EhMyTagEntry>()
+        val seenIds = HashSet<Long>()
+        for (row in doc.select("div[id^=usertag_]")) {
+            val idStr = row.id().removePrefix("usertag_")
+            val tagId = idStr.toLongOrNull() ?: continue
+            if (!seenIds.add(tagId)) continue
+            val tagEl = row.selectFirst("div.gt, div.gtl, div.gtw, a[title]")
+            val rawName = tagEl?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
+                ?: tagEl?.text()?.trim().orEmpty()
+            if (rawName.isBlank()) continue
+            val watchInput = row.selectFirst("#tagwatch_$tagId, input[id=tagwatch_$tagId]")
+            val hideInput = row.selectFirst("#taghide_$tagId, input[id=taghide_$tagId]")
+            val weightInput = row.selectFirst("#tagweight_$tagId, input[id=tagweight_$tagId]")
+            val watched = watchInput?.hasAttr("checked") == true
+            val hidden = hideInput?.hasAttr("checked") == true
+            val weight = weightInput?.attr("value")?.trim()?.toIntOrNull() ?: 10
+            entries += com.igonso.eh.model.EhMyTagEntry(
+                tagId = tagId,
+                tagName = rawName,
+                watched = watched,
+                hidden = hidden,
+                weight = weight,
+            )
+        }
+        return com.igonso.eh.model.EhMyTagsPage(
+            apiUid = apiUid,
+            apiKey = apiKey,
+            tags = entries,
+        )
     }
 }

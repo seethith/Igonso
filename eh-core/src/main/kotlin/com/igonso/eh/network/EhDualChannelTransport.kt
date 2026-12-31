@@ -6,6 +6,7 @@ import com.igonso.eh.model.EhRoutingMode
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.net.Proxy
@@ -54,7 +55,7 @@ class EhDualChannelTransport(
     private val defaultTrustManager = EhDirectSslSocketFactory.defaultTrustManagerAndFactory().second
     private val directSslSocketFactory = EhDirectSslSocketFactory(
         sniBypassEnabledProvider = {
-            config.sniBypassEnabled && config.routingMode == EhRoutingMode.DIRECT_DOH
+            config.sniBypassEnabled && config.routingMode != EhRoutingMode.FULL_PROXY
         },
     )
 
@@ -76,6 +77,25 @@ class EhDualChannelTransport(
 
     val controlClient: OkHttpClient get() = _controlClient
     val hathClient: OkHttpClient get() = _hathClient
+
+    /**
+     * Routes image downloads to the exact right channel:
+     * - In `SPLIT_CONTROL_PROXY_HATH_DIRECT`, non-H@H official origin URLs (e.g. `e-hentai.org` /
+     *   `exhentai.org` when `EhHathPolicy.DISABLED` is active) must go through the proxied
+     *   [controlClient] rather than the `NO_PROXY` [hathClient].
+     * - All `*.hath.network` nodes (volunteer 4-part + official 3-part) and direct/full-proxy
+     *   images use [hathClient] (which now carries SNI-less TLS for eligible hosts & domain-scoped cookies).
+     */
+    fun imageClientForUrl(url: String): OkHttpClient {
+        val cfg = config
+        if (cfg.routingMode == EhRoutingMode.SPLIT_CONTROL_PROXY_HATH_DIRECT) {
+            val host = url.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
+            if (host.isNotBlank() && !EhBuiltinHosts.isHathHost(host)) {
+                return controlClient
+            }
+        }
+        return hathClient
+    }
 
     /**
      * Non-null ONLY in `SPLIT_CONTROL_PROXY_HATH_DIRECT` mode: routes a single stubborn H@H image
@@ -152,6 +172,7 @@ class EhDualChannelTransport(
         runCatching { _controlClient.dispatcher.executorService.shutdown() }
         runCatching { _hathClient.dispatcher.executorService.shutdown() }
         runCatching { _hathProxyFallbackClient?.dispatcher?.executorService?.shutdown() }
+        runCatching { dohDns.close() }
         runCatching { evictExecutor.shutdownNow() }
     }
 
@@ -190,6 +211,7 @@ class EhDualChannelTransport(
             .connectionPool(controlPool)
             .cookieJar(cookieJar)
             .dns(effectiveDns)
+            .addNetworkInterceptor(cleartextGuardInterceptor)
             .eventListenerFactory(
                 diagnostics.createEventListenerFactory(
                     channel = "CONTROL",
@@ -209,6 +231,7 @@ class EhDualChannelTransport(
             .callTimeout(cfg.controlConnectTimeoutSec * 2 + cfg.controlReadTimeoutSec, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(true)
+            .followSslRedirects(false)
 
         if (cfg.routingMode == EhRoutingMode.DIRECT_DOH && cfg.sniBypassEnabled) {
             builder.sslSocketFactory(directSslSocketFactory, defaultTrustManager)
@@ -231,13 +254,19 @@ class EhDualChannelTransport(
         val builder = OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .connectionPool(hathPool)
+            .cookieJar(cookieJar)
             .dns(effectiveDns)
+            .addNetworkInterceptor(cleartextGuardInterceptor)
             .eventListenerFactory(
                 diagnostics.createEventListenerFactory(
                     channel = "HATH",
                     dnsTraceLookup = { host -> dohDns.lastTraceFor(host) },
-                    sniModeLookup = { _ ->
-                        if (cfg.routingMode == EhRoutingMode.FULL_PROXY) "PROXY(${cfg.proxy.type})" else "H@H直连"
+                    sniModeLookup = { host ->
+                        when {
+                            cfg.routingMode == EhRoutingMode.FULL_PROXY -> "PROXY(${cfg.proxy.type})"
+                            cfg.sniBypassEnabled && directSslSocketFactory.shouldOmitSni(host) -> "SNI-LESS官方源"
+                            else -> "H@H直连"
+                        }
                     },
                     ipRanker = ipRanker,
                 )
@@ -247,6 +276,10 @@ class EhDualChannelTransport(
             .callTimeout(cfg.hathCallTimeoutSec, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(true)
+
+        if (cfg.routingMode != EhRoutingMode.FULL_PROXY && cfg.sniBypassEnabled) {
+            builder.sslSocketFactory(directSslSocketFactory, defaultTrustManager)
+        }
 
         when (cfg.routingMode) {
             EhRoutingMode.DIRECT_DOH,
@@ -266,6 +299,7 @@ class EhDualChannelTransport(
             })
             .connectionPool(proxyFallbackPool)
             .dns(dnsForProxiedClient(cfg))
+            .addNetworkInterceptor(cleartextGuardInterceptor)
             .eventListenerFactory(
                 diagnostics.createEventListenerFactory(
                     channel = "HATH-PROXY",
@@ -312,5 +346,23 @@ class EhDualChannelTransport(
     companion object {
         const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+
+        internal val cleartextGuardInterceptor = okhttp3.Interceptor { chain ->
+            val req = chain.request()
+            if (!req.url.isHttps && !isAllowedCleartextHost(req.url.host)) {
+                throw IOException("已拦截非 HTTPS 明文连接：${req.url.host}")
+            }
+            chain.proceed(req)
+        }
+
+        /** Cleartext HTTP in :eh-core is strictly limited to local loopback test servers and legacy port-80 H@H nodes. */
+        fun isAllowedCleartextHost(host: String): Boolean {
+            val h = host.trim().lowercase()
+            return h == "localhost" ||
+                h == "127.0.0.1" ||
+                h == "::1" ||
+                h == "hath.network" ||
+                h.endsWith(".hath.network")
+        }
     }
 }

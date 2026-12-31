@@ -3,6 +3,7 @@ package com.igonso.app
 import android.Manifest
 import android.app.Application
 import android.app.KeyguardManager
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -26,8 +27,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -36,24 +37,32 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -69,13 +78,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -84,24 +96,36 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.igonso.app.data.QuickSearchBookmark
 import com.igonso.app.data.store.IgonsoStoreJson
 import com.igonso.app.ui.components.BorderlessFeatheredBottomBar
 import com.igonso.app.ui.components.MainAppTab
-import com.igonso.app.ui.components.specularRimBrush
 import com.igonso.app.ui.screens.AccountLoginScreen
+import com.igonso.app.ui.screens.BookmarksScreen
 import com.igonso.app.ui.screens.BrowseScreen
+import com.igonso.app.ui.screens.CommunityToplistScreen
+import com.igonso.app.ui.screens.ContentFilterScreen
 import com.igonso.app.ui.screens.DetailScreen
 import com.igonso.app.ui.screens.DevTestConsoleScreen
+import com.igonso.app.ui.screens.DownloadsScreen
 import com.igonso.app.ui.screens.FavoritesScreen
+import com.igonso.app.ui.screens.GalleryListScreen
+import com.igonso.app.ui.screens.GalleryListSessionRegistry
+import com.igonso.app.ui.screens.HistoryScreen
+import com.igonso.app.ui.screens.ImageLookupRequestPayload
 import com.igonso.app.ui.screens.NetworkLabScreen
 import com.igonso.app.ui.screens.ReaderScreen
 import com.igonso.app.ui.screens.SearchScreen
+import com.igonso.app.ui.screens.SettingsScreen
 import com.igonso.app.ui.screens.UserCenterScreen
 import com.igonso.app.ui.screens.WebLoginScreen
 import com.igonso.app.ui.screens.prepareLookupImageBytes
 import com.igonso.app.ui.theme.IgonsoTheme
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
+import com.igonso.eh.model.EhCategory
+import com.igonso.eh.model.SearchTab
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -129,9 +153,38 @@ val LocalRequestNotificationPermission = staticCompositionLocalOf<() -> Unit> { 
 
 sealed interface IgonsoRoute {
     data object MainTabs : IgonsoRoute
-    data object Search : IgonsoRoute
+    data class Search(
+        val initialKeyword: String? = null,
+        val categoryNames: List<String>? = null,
+        val minRating: Int? = null,
+        val minPages: Int? = null,
+        val maxPages: Int? = null,
+        val showExpunged: Boolean? = null,
+        val editingBookmarkId: String? = null,
+    ) : IgonsoRoute
+    data class GalleryList(
+        val title: String,
+        val keyword: String = "",
+        val categoryNames: List<String> = emptyList(),
+        val minRating: Int = 0,
+        val minPages: Int = 0,
+        val maxPages: Int = 0,
+        val showExpunged: Boolean = false,
+        val onlyChineseOverride: Boolean? = null,
+        val hideAiOverride: Boolean? = null,
+        val jump: String? = null,
+        val range: Int? = null,
+        val resumeCursor: String? = null,
+        val imageLookupSessionId: String = "",
+    ) : IgonsoRoute
     data class Detail(val gid: Long, val token: String, val coverUrl: String = "") : IgonsoRoute
     data object Reader : IgonsoRoute
+    data object Downloads : IgonsoRoute
+    data object Bookmarks : IgonsoRoute
+    data object History : IgonsoRoute
+    data object CommunityToplist : IgonsoRoute
+    data object Settings : IgonsoRoute
+    data object ContentFilter : IgonsoRoute
     data object NetworkLab : IgonsoRoute
     data object DevConsole : IgonsoRoute
     data object AccountLogin : IgonsoRoute
@@ -141,9 +194,37 @@ sealed interface IgonsoRoute {
 @Serializable
 sealed interface SavedRouteDto {
     @Serializable @SerialName("main") data object MainTabs : SavedRouteDto
-    @Serializable @SerialName("search") data object Search : SavedRouteDto
+    @Serializable @SerialName("search") data class Search(
+        val initialKeyword: String? = null,
+        val categoryNames: List<String>? = null,
+        val minRating: Int? = null,
+        val minPages: Int? = null,
+        val maxPages: Int? = null,
+        val showExpunged: Boolean? = null,
+        val editingBookmarkId: String? = null,
+    ) : SavedRouteDto
+    @Serializable @SerialName("gallery_list") data class GalleryList(
+        val title: String,
+        val keyword: String = "",
+        val categoryNames: List<String> = emptyList(),
+        val minRating: Int = 0,
+        val minPages: Int = 0,
+        val maxPages: Int = 0,
+        val showExpunged: Boolean = false,
+        val onlyChineseOverride: Boolean? = null,
+        val hideAiOverride: Boolean? = null,
+        val jump: String? = null,
+        val range: Int? = null,
+        val resumeCursor: String? = null,
+    ) : SavedRouteDto
     @Serializable @SerialName("detail") data class Detail(val gid: Long, val token: String, val coverUrl: String = "") : SavedRouteDto
     @Serializable @SerialName("reader") data object Reader : SavedRouteDto
+    @Serializable @SerialName("downloads") data object Downloads : SavedRouteDto
+    @Serializable @SerialName("bookmarks") data object Bookmarks : SavedRouteDto
+    @Serializable @SerialName("history") data object History : SavedRouteDto
+    @Serializable @SerialName("community_toplist") data object CommunityToplist : SavedRouteDto
+    @Serializable @SerialName("settings") data object Settings : SavedRouteDto
+    @Serializable @SerialName("content_filter") data object ContentFilter : SavedRouteDto
     @Serializable @SerialName("lab") data object NetworkLab : SavedRouteDto
     @Serializable @SerialName("dev") data object DevConsole : SavedRouteDto
     @Serializable @SerialName("login") data object AccountLogin : SavedRouteDto
@@ -157,9 +238,43 @@ internal object IgonsoRouteSerializer {
             routes.forEach { r ->
                 when (r) {
                     IgonsoRoute.MainTabs -> add(SavedRouteDto.MainTabs)
-                    IgonsoRoute.Search -> add(SavedRouteDto.Search)
+                    is IgonsoRoute.Search -> add(
+                        SavedRouteDto.Search(
+                            initialKeyword = r.initialKeyword,
+                            categoryNames = r.categoryNames,
+                            minRating = r.minRating,
+                            minPages = r.minPages,
+                            maxPages = r.maxPages,
+                            showExpunged = r.showExpunged,
+                            editingBookmarkId = r.editingBookmarkId,
+                        )
+                    )
+                    is IgonsoRoute.GalleryList -> if (r.imageLookupSessionId.isBlank()) {
+                        add(
+                            SavedRouteDto.GalleryList(
+                                title = r.title,
+                                keyword = r.keyword,
+                                categoryNames = r.categoryNames,
+                                minRating = r.minRating,
+                                minPages = r.minPages,
+                                maxPages = r.maxPages,
+                                showExpunged = r.showExpunged,
+                                onlyChineseOverride = r.onlyChineseOverride,
+                                hideAiOverride = r.hideAiOverride,
+                                jump = r.jump,
+                                range = r.range,
+                                resumeCursor = r.resumeCursor,
+                            )
+                        )
+                    }
                     is IgonsoRoute.Detail -> add(SavedRouteDto.Detail(r.gid, r.token, r.coverUrl))
                     IgonsoRoute.Reader -> add(SavedRouteDto.Reader)
+                    IgonsoRoute.Downloads -> add(SavedRouteDto.Downloads)
+                    IgonsoRoute.Bookmarks -> add(SavedRouteDto.Bookmarks)
+                    IgonsoRoute.History -> add(SavedRouteDto.History)
+                    IgonsoRoute.CommunityToplist -> add(SavedRouteDto.CommunityToplist)
+                    IgonsoRoute.Settings -> add(SavedRouteDto.Settings)
+                    IgonsoRoute.ContentFilter -> add(SavedRouteDto.ContentFilter)
                     IgonsoRoute.NetworkLab -> add(SavedRouteDto.NetworkLab)
                     IgonsoRoute.DevConsole -> add(SavedRouteDto.DevConsole)
                     IgonsoRoute.AccountLogin -> add(SavedRouteDto.AccountLogin)
@@ -168,11 +283,11 @@ internal object IgonsoRouteSerializer {
             }
         }
         val normalized = if (dtos.firstOrNull() == SavedRouteDto.MainTabs) {
-            dtos.takeLast(20).let { tail ->
+            dtos.takeLast(24).let { tail ->
                 if (tail.firstOrNull() == SavedRouteDto.MainTabs) tail else listOf(SavedRouteDto.MainTabs) + tail
             }
         } else {
-            listOf(SavedRouteDto.MainTabs) + dtos.filter { it != SavedRouteDto.MainTabs }.takeLast(19)
+            listOf(SavedRouteDto.MainTabs) + dtos.filter { it != SavedRouteDto.MainTabs }.takeLast(23)
         }
         return IgonsoStoreJson.encodeToString(listSer, normalized)
     }
@@ -184,9 +299,37 @@ internal object IgonsoRouteSerializer {
         val routes = parsed.map { dto ->
             when (dto) {
                 SavedRouteDto.MainTabs -> IgonsoRoute.MainTabs
-                SavedRouteDto.Search -> IgonsoRoute.Search
+                is SavedRouteDto.Search -> IgonsoRoute.Search(
+                    initialKeyword = dto.initialKeyword,
+                    categoryNames = dto.categoryNames,
+                    minRating = dto.minRating,
+                    minPages = dto.minPages,
+                    maxPages = dto.maxPages,
+                    showExpunged = dto.showExpunged,
+                    editingBookmarkId = dto.editingBookmarkId,
+                )
+                is SavedRouteDto.GalleryList -> IgonsoRoute.GalleryList(
+                    title = dto.title,
+                    keyword = dto.keyword,
+                    categoryNames = dto.categoryNames,
+                    minRating = dto.minRating,
+                    minPages = dto.minPages,
+                    maxPages = dto.maxPages,
+                    showExpunged = dto.showExpunged,
+                    onlyChineseOverride = dto.onlyChineseOverride,
+                    hideAiOverride = dto.hideAiOverride,
+                    jump = dto.jump,
+                    range = dto.range,
+                    resumeCursor = dto.resumeCursor,
+                )
                 is SavedRouteDto.Detail -> IgonsoRoute.Detail(dto.gid, dto.token, dto.coverUrl)
                 SavedRouteDto.Reader -> IgonsoRoute.Reader
+                SavedRouteDto.Downloads -> IgonsoRoute.Downloads
+                SavedRouteDto.Bookmarks -> IgonsoRoute.Bookmarks
+                SavedRouteDto.History -> IgonsoRoute.History
+                SavedRouteDto.CommunityToplist -> IgonsoRoute.CommunityToplist
+                SavedRouteDto.Settings -> IgonsoRoute.Settings
+                SavedRouteDto.ContentFilter -> IgonsoRoute.ContentFilter
                 SavedRouteDto.NetworkLab -> IgonsoRoute.NetworkLab
                 SavedRouteDto.DevConsole -> IgonsoRoute.DevConsole
                 SavedRouteDto.AccountLogin -> IgonsoRoute.AccountLogin
@@ -223,6 +366,9 @@ class IgonsoAppViewModel(
     // Security-critical lock state intentionally stays in-memory only (NEVER saved in SavedStateHandle)
     val isAppLocked = MutableStateFlow(false)
     val lockErrorMessage = MutableStateFlow("")
+    /** EhViewer-style Clipboard Gallery URL Sniffer banner state `(gid, token, rawText)`. */
+    val clipboardGalleryHint = MutableStateFlow<Triple<Long, String, String>?>(null)
+    var lastHandledClipboardText: String = ""
     var pendingExternalIntent: Intent? = null
     var needsInitialLockCheck: Boolean = true
     var backgroundedAtElapsedMs: Long = 0L
@@ -246,26 +392,31 @@ class IgonsoAppViewModel(
         }
 
         // If restored after Process Death directly onto Reader route, restore the exact gallery & page!
-        if (backStack.lastOrNull() is IgonsoRoute.Reader && controller.reader.value.gid == 0L) {
-            val gid = savedStateHandle.get<Long>(KEY_READER_GID) ?: 0L
-            val token = savedStateHandle.get<String>(KEY_READER_TOKEN).orEmpty()
-            val savedPage = savedStateHandle.get<Int>(KEY_READER_PAGE) ?: 1
-            val preferOffline = savedStateHandle.get<Boolean>(KEY_READER_OFFLINE) ?: false
-            if (gid <= 0L) {
+        ensureReaderSessionRestoredIfNeeded()
+    }
+
+    /** Restores an interrupted Reader session if `IgonsoRoute.Reader` is top of stack with empty state. */
+    fun ensureReaderSessionRestoredIfNeeded() {
+        if (backStack.lastOrNull() !is IgonsoRoute.Reader) return
+        if (controller.reader.value.gid > 0L || _isRestoringReader.value) return
+        val gid = savedStateHandle.get<Long>(KEY_READER_GID) ?: 0L
+        val token = savedStateHandle.get<String>(KEY_READER_TOKEN).orEmpty()
+        val savedPage = savedStateHandle.get<Int>(KEY_READER_PAGE) ?: 1
+        val preferOffline = savedStateHandle.get<Boolean>(KEY_READER_OFFLINE) ?: false
+        if (gid <= 0L) {
+            popRoute()
+            return
+        }
+        _isRestoringReader.value = true
+        viewModelScope.launch {
+            val ok = runCatching {
+                controller.restoreReaderSession(gid, token, savedPage, preferOffline)
+            }.getOrDefault(false)
+            _isRestoringReader.value = false
+            if (!ok && backStack.lastOrNull() is IgonsoRoute.Reader) {
                 popRoute()
-            } else {
-                _isRestoringReader.value = true
-                viewModelScope.launch {
-                    val ok = runCatching {
-                        controller.restoreReaderSession(gid, token, savedPage, preferOffline)
-                    }.getOrDefault(false)
-                    _isRestoringReader.value = false
-                    if (!ok && backStack.lastOrNull() is IgonsoRoute.Reader) {
-                        popRoute()
-                        if (token.isNotBlank() && backStack.lastOrNull() !is IgonsoRoute.Detail) {
-                            pushRoute(IgonsoRoute.Detail(gid, token))
-                        }
-                    }
+                if (token.isNotBlank() && backStack.lastOrNull() !is IgonsoRoute.Detail) {
+                    pushRoute(IgonsoRoute.Detail(gid, token))
                 }
             }
         }
@@ -295,7 +446,8 @@ class IgonsoAppViewModel(
     fun popRoute(): IgonsoRoute? {
         if (backStack.size > 1) {
             val popped = backStack.removeAt(backStack.lastIndex)
-            if (popped is IgonsoRoute.Reader) {
+            if (popped is IgonsoRoute.Reader && backStack.none { it is IgonsoRoute.Reader }) {
+                controller.onReaderExited()
                 savedStateHandle[KEY_READER_GID] = 0L
                 _isRestoringReader.value = false
             }
@@ -312,6 +464,9 @@ class IgonsoAppViewModel(
         val removed = mutableListOf<Pair<IgonsoRoute, Int>>()
         for (i in backStack.lastIndex downTo 1) {
             removed += backStack[i] to (i + 1)
+        }
+        if (removed.any { it.first is IgonsoRoute.Reader }) {
+            controller.onReaderExited()
         }
         backStack.clear()
         backStack.add(IgonsoRoute.MainTabs)
@@ -373,6 +528,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (::appVm.isInitialized) {
+            // Android invokes onNewIntent() BEFORE onStart(): enforce background timeout lock first
+            // so external deep links / share intents can NEVER bypass the privacy lock!
+            enforceBackgroundTimeoutLockIfNeeded()
             dispatchOrDeferExternalIntent(intent)
         }
     }
@@ -450,12 +608,19 @@ class MainActivity : ComponentActivity() {
                         Toast.makeText(this@MainActivity, "无法读取分享的图片", Toast.LENGTH_LONG).show()
                         return@launch
                     }
-                    appVm.controller.searchByImageBytes(
-                        bytes = prepared.first,
-                        fileName = prepared.second,
-                        useSimilarity = true,
+                    val sessionId = GalleryListSessionRegistry.putImageLookup(
+                        ImageLookupRequestPayload(
+                            bytes = prepared.first,
+                            fileName = prepared.second,
+                            useSimilarity = true,
+                        )
                     )
-                    appVm.popToMainTab(MainAppTab.EXPLORE)
+                    appVm.pushRoute(
+                        IgonsoRoute.GalleryList(
+                            title = "以图搜本结果",
+                            imageLookupSessionId = sessionId,
+                        )
+                    )
                 }
             }
         }
@@ -543,6 +708,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        enforceBackgroundTimeoutLockIfNeeded()
+    }
+
+    private fun enforceBackgroundTimeoutLockIfNeeded() {
         val now = SystemClock.elapsedRealtime()
         val elapsedBg = if (appVm.backgroundedAtElapsedMs > 0L) now - appVm.backgroundedAtElapsedMs else 0L
         appVm.backgroundedAtElapsedMs = 0L
@@ -560,6 +729,30 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         appVm.suppressLockUntilElapsedMs = 0L
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && !appVm.isAppLocked.value) {
+            sniffClipboardGalleryUrl()
+        }
+    }
+
+    private fun sniffClipboardGalleryUrl() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
+        if (clip.itemCount <= 0) return
+        val text = clip.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+        if (text.isBlank() || text == appVm.lastHandledClipboardText) return
+        val match = CLIPBOARD_GALLERY_REGEX.find(text) ?: return
+        val gid = match.groupValues[1].toLongOrNull()?.takeIf { it > 0L } ?: return
+        val token = match.groupValues[2].lowercase()
+        val currentTop = appVm.backStack.lastOrNull()
+        if (currentTop is IgonsoRoute.Detail && currentTop.gid == gid) {
+            appVm.lastHandledClipboardText = text
+            return
+        }
+        appVm.clipboardGalleryHint.value = Triple(gid, token, text)
     }
 
     override fun onDestroy() {
@@ -691,6 +884,7 @@ class MainActivity : ComponentActivity() {
     private companion object {
         val DEEP_LINK_GALLERY_REGEX = Regex("^/g/(\\d+)/([0-9a-fA-F]{6,16})/?", RegexOption.IGNORE_CASE)
         val DEEP_LINK_SINGLE_PAGE_REGEX = Regex("^/s/([0-9a-fA-F]{6,16})/(\\d+)-(\\d+)/?", RegexOption.IGNORE_CASE)
+        val CLIPBOARD_GALLERY_REGEX = Regex("https?://(?:e-hentai|exhentai)\\.org/g/(\\d+)/([0-9a-fA-F]{6,16})/?", RegexOption.IGNORE_CASE)
     }
 }
 
@@ -705,6 +899,7 @@ fun IgonsoAppRoot(
 ) {
     val controller = appVm.controller
     val labState by controller.lab.collectAsState()
+    val uiPrefs by controller.uiPrefs.collectAsState()
     val readerState by controller.reader.collectAsState()
     val restoringReader by appVm.isRestoringReader.collectAsState()
     val backStack = appVm.backStack
@@ -712,13 +907,44 @@ fun IgonsoAppRoot(
     var browseScrollTopNonce by remember { mutableIntStateOf(0) }
     var favScrollTopNonce by remember { mutableIntStateOf(0) }
     var userScrollTopNonce by remember { mutableIntStateOf(0) }
+    var favSelectionMode by remember { mutableStateOf(false) }
     var devConsoleUnlocked by rememberSaveable { mutableStateOf(BuildConfig.DEBUG) }
     val saveableStateHolder = rememberSaveableStateHolder()
+
+    LaunchedEffect(Unit) {
+        if (controller.uiPrefs.value.webDavAutoSyncOnStart && controller.webDavConfig.value.isConfigured) {
+            controller.syncWebDavTwoWay()
+        }
+    }
 
     val currentRoute = backStack.lastOrNull() ?: IgonsoRoute.MainTabs
     val stackDepth = backStack.size
 
     fun detailStateKey(route: IgonsoRoute.Detail, depth: Int): String = "detail_${route.gid}_$depth"
+    fun galleryListStateKey(route: IgonsoRoute.GalleryList, depth: Int): String =
+        "glist_${depth}_${route.title}_${route.keyword}_${route.resumeCursor.orEmpty()}_${route.imageLookupSessionId}"
+
+    fun formatTagDisplayTitle(rawQuery: String): String {
+        val cleaned = rawQuery.trim()
+        val tokens = com.igonso.app.ui.screens.parseSearchQueryTokens(cleaned)
+        if (tokens.size > 1) {
+            return tokens.take(3).joinToString(" + ") { tok ->
+                val (label, negated) = com.igonso.app.ui.screens.formatSearchTokenLabel(tok, controller.engine.tagTranslator)
+                if (negated) "排除:$label" else label
+            } + if (tokens.size > 3) "…" else ""
+        }
+        if (cleaned.startsWith("uploader:", ignoreCase = true)) {
+            return cleaned.substringAfter(":").trim().trim('"').ifBlank { cleaned }
+        }
+        val colonIdx = cleaned.indexOf(':')
+        if (colonIdx > 0 && ' ' !in cleaned.substring(0, colonIdx)) {
+            val ns = cleaned.substring(0, colonIdx)
+            val rawTag = cleaned.substring(colonIdx + 1).trim().trim('"').removeSuffix("$")
+            val zh = controller.engine.tagTranslator.translateTag(ns, rawTag)
+            if (zh.isNotBlank()) return zh
+        }
+        return cleaned.removeSuffix("$")
+    }
 
     fun pushRoute(next: IgonsoRoute) {
         appVm.pushRoute(next)
@@ -727,18 +953,72 @@ fun IgonsoAppRoot(
     fun popRoute() {
         val prevDepth = backStack.size
         val popped = appVm.popRoute()
-        if (popped is IgonsoRoute.Detail) {
-            saveableStateHolder.removeState(detailStateKey(popped, prevDepth))
+        when (popped) {
+            is IgonsoRoute.Detail -> saveableStateHolder.removeState(detailStateKey(popped, prevDepth))
+            is IgonsoRoute.GalleryList -> {
+                val k = galleryListStateKey(popped, prevDepth)
+                saveableStateHolder.removeState(k)
+                GalleryListSessionRegistry.remove(k, popped.imageLookupSessionId)
+            }
+            else -> Unit
         }
     }
 
     fun popToMainTab(tab: MainAppTab) {
         val removed = appVm.popToMainTab(tab)
         removed.forEach { (popped, depth) ->
-            if (popped is IgonsoRoute.Detail) {
-                saveableStateHolder.removeState(detailStateKey(popped, depth))
+            when (popped) {
+                is IgonsoRoute.Detail -> saveableStateHolder.removeState(detailStateKey(popped, depth))
+                is IgonsoRoute.GalleryList -> {
+                    val k = galleryListStateKey(popped, depth)
+                    saveableStateHolder.removeState(k)
+                    GalleryListSessionRegistry.remove(k, popped.imageLookupSessionId)
+                }
+                else -> Unit
             }
         }
+    }
+
+    fun openQuickSearchBookmark(bm: QuickSearchBookmark, preferStackedList: Boolean) {
+        val tab = runCatching { SearchTab.valueOf(bm.tabName) }.getOrDefault(SearchTab.FRONT)
+        val isHomePureFeed = (tab == SearchTab.POPULAR || tab == SearchTab.TOPLIST) &&
+            bm.keyword.isBlank() && bm.categoryNames.isEmpty() && bm.minRating == 0 &&
+            bm.minPages == 0 && bm.maxPages == 0 && !bm.showExpunged
+        if (!preferStackedList || isHomePureFeed) {
+            controller.applyQuickSearchBookmark(bm)
+            popToMainTab(MainAppTab.EXPLORE)
+        } else {
+            pushRoute(
+                IgonsoRoute.GalleryList(
+                    title = bm.name,
+                    keyword = bm.keyword,
+                    categoryNames = bm.categoryNames,
+                    minRating = bm.minRating,
+                    minPages = bm.minPages,
+                    maxPages = bm.maxPages,
+                    showExpunged = bm.showExpunged,
+                    onlyChineseOverride = bm.onlyChinese,
+                    hideAiOverride = bm.hideAi,
+                    jump = bm.jump,
+                    range = bm.range,
+                    resumeCursor = bm.nextCursor,
+                )
+            )
+        }
+    }
+
+    fun openEditQuickSearchBookmark(bm: QuickSearchBookmark) {
+        pushRoute(
+            IgonsoRoute.Search(
+                initialKeyword = bm.keyword,
+                categoryNames = bm.categoryNames,
+                minRating = bm.minRating,
+                minPages = bm.minPages,
+                maxPages = bm.maxPages,
+                showExpunged = bm.showExpunged,
+                editingBookmarkId = bm.id,
+            )
+        )
     }
 
     LaunchedEffect(currentRoute) {
@@ -762,20 +1042,26 @@ fun IgonsoAppRoot(
                     val (toRoute, toDepth) = targetState
                     when {
                         toRoute is IgonsoRoute.Reader -> {
-                            (fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.965f)) togetherWith
-                                fadeOut(tween(180))
+                            (fadeIn(tween(260, easing = FastOutSlowInEasing)) +
+                                scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.95f)) togetherWith
+                                (fadeOut(tween(180)) + scaleOut(tween(200), targetScale = 1.02f))
                         }
                         fromRoute is IgonsoRoute.Reader -> {
-                            fadeIn(tween(200)) togetherWith
-                                (fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.965f))
+                            (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                                scaleIn(tween(220, easing = FastOutSlowInEasing), initialScale = 1.02f)) togetherWith
+                                (fadeOut(tween(200)) + scaleOut(tween(200), targetScale = 0.95f))
                         }
                         toDepth >= fromDepth -> {
-                            (fadeIn(tween(210)) + slideInHorizontally(tween(220)) { it / 14 }) togetherWith
-                                (fadeOut(tween(170)) + slideOutHorizontally(tween(180)) { -it / 24 })
+                            (fadeIn(tween(240, easing = FastOutSlowInEasing)) +
+                                slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 10 }) togetherWith
+                                (fadeOut(tween(190)) + scaleOut(tween(220), targetScale = 0.97f) +
+                                    slideOutHorizontally(tween(220)) { -it / 22 })
                         }
                         else -> {
-                            (fadeIn(tween(200)) + slideInHorizontally(tween(200)) { -it / 24 }) togetherWith
-                                (fadeOut(tween(170)) + slideOutHorizontally(tween(180)) { it / 12 })
+                            (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                                scaleIn(tween(240, easing = FastOutSlowInEasing), initialScale = 0.97f) +
+                                slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 22 }) togetherWith
+                                (fadeOut(tween(180)) + slideOutHorizontally(tween(200)) { it / 10 })
                         }
                     }
                 },
@@ -783,84 +1069,298 @@ fun IgonsoAppRoot(
             ) { (current, depth) ->
                 when (current) {
                     IgonsoRoute.MainTabs -> {
+                        val tabScope = rememberCoroutineScope()
+                        val pagerState = rememberPagerState(
+                            initialPage = activeTab.index,
+                            pageCount = { MainAppTab.ordered.size },
+                        )
+
+                        // Sync user swipe -> ViewModel activeTab
+                        LaunchedEffect(pagerState) {
+                            snapshotFlow { pagerState.settledPage }
+                                .distinctUntilChanged()
+                                .collect { page ->
+                                    val tab = MainAppTab.fromIndex(page)
+                                    if (appVm.activeTab != tab) {
+                                        appVm.selectMainTab(tab)
+                                    }
+                                }
+                        }
+
+                        // Sync programmatic activeTab change (e.g. Back button / popToMainTab) -> pagerState
+                        LaunchedEffect(activeTab) {
+                            if (pagerState.currentPage != activeTab.index && !pagerState.isScrollInProgress) {
+                                pagerState.animateScrollToPage(
+                                    page = activeTab.index,
+                                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                                )
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .systemBarsPadding(),
                         ) {
-                            Crossfade(
-                                targetState = activeTab,
-                                animationSpec = tween(160),
-                                label = "igonso_tab_crossfade",
-                            ) { tab ->
-                                saveableStateHolder.SaveableStateProvider(key = tab.name) {
-                                    when (tab) {
-                                        MainAppTab.EXPLORE -> BrowseScreen(
-                                            controller = controller,
-                                            scrollToTopNonce = browseScrollTopNonce,
-                                            onOpenDetail = { gid, token, coverUrl ->
-                                                pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
-                                            },
-                                            onOpenSearch = { pushRoute(IgonsoRoute.Search) },
-                                            onOpenDevConsole = { pushRoute(IgonsoRoute.NetworkLab) },
-                                            onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
-                                        )
-                                        MainAppTab.FAVORITES -> FavoritesScreen(
-                                            controller = controller,
-                                            scrollToTopNonce = favScrollTopNonce,
-                                            onOpenDetail = { gid, token, coverUrl ->
-                                                pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
-                                            },
-                                            onOpenOfflineRead = { task, startPage ->
-                                                controller.openOfflineReader(task, startPage)
-                                                pushRoute(IgonsoRoute.Reader)
-                                            },
-                                            onOpenBookmark = { bm ->
-                                                controller.openBookmarkDirectly(
-                                                    bookmark = bm,
-                                                    onOpenReaderRoute = { pushRoute(IgonsoRoute.Reader) },
-                                                    onOpenDetailFallback = { g, t, c -> pushRoute(IgonsoRoute.Detail(g, t, c)) },
-                                                )
-                                            },
-                                            onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
-                                        )
-                                        MainAppTab.USER -> UserCenterScreen(
-                                            controller = controller,
-                                            scrollToTopNonce = userScrollTopNonce,
-                                            devConsoleUnlocked = devConsoleUnlocked,
-                                            onUnlockDevConsole = { devConsoleUnlocked = true },
-                                            onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
-                                            onOpenLab = { pushRoute(IgonsoRoute.NetworkLab) },
-                                            onOpenDevConsole = { pushRoute(IgonsoRoute.DevConsole) },
-                                        )
+                            HorizontalPager(
+                                state = pagerState,
+                                beyondViewportPageCount = 2,
+                                modifier = Modifier.fillMaxSize(),
+                            ) { page ->
+                                val tab = MainAppTab.fromIndex(page)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val pageOffset = abs(
+                                                (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                                            ).coerceIn(0f, 1f)
+                                            val scale = 1f - 0.016f * pageOffset
+                                            scaleX = scale
+                                            scaleY = scale
+                                        },
+                                ) {
+                                    val mainBottomPad = if (uiPrefs.hideBottomNavBar) 14 else 78
+                                    saveableStateHolder.SaveableStateProvider(key = tab.name) {
+                                        when (tab) {
+                                            MainAppTab.EXPLORE -> BrowseScreen(
+                                                controller = controller,
+                                                scrollToTopNonce = browseScrollTopNonce,
+                                                onOpenDetail = { gid, token, coverUrl ->
+                                                    pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
+                                                },
+                                                onOpenSearch = { pushRoute(IgonsoRoute.Search()) },
+                                                onOpenDevConsole = { pushRoute(IgonsoRoute.NetworkLab) },
+                                                onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
+                                                onOpenBookmark = { bm -> openQuickSearchBookmark(bm, preferStackedList = false) },
+                                                onEditBookmark = { bm -> openEditQuickSearchBookmark(bm) },
+                                                bottomPaddingDp = mainBottomPad,
+                                            )
+                                            MainAppTab.FAVORITES -> FavoritesScreen(
+                                                controller = controller,
+                                                scrollToTopNonce = favScrollTopNonce,
+                                                onOpenDetail = { gid, token, coverUrl ->
+                                                    pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
+                                                },
+                                                onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
+                                                bottomPaddingDp = mainBottomPad,
+                                                onSelectionModeChanged = { favSelectionMode = it },
+                                            )
+                                            MainAppTab.USER -> UserCenterScreen(
+                                                controller = controller,
+                                                scrollToTopNonce = userScrollTopNonce,
+                                                onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
+                                                onOpenSettings = { pushRoute(IgonsoRoute.Settings) },
+                                                onOpenDownloads = { pushRoute(IgonsoRoute.Downloads) },
+                                                onOpenBookmarks = { pushRoute(IgonsoRoute.Bookmarks) },
+                                                onOpenHistory = { pushRoute(IgonsoRoute.History) },
+                                                onOpenCommunityToplist = { pushRoute(IgonsoRoute.CommunityToplist) },
+                                                onOpenContentFilter = { pushRoute(IgonsoRoute.ContentFilter) },
+                                                bottomPaddingDp = mainBottomPad,
+                                            )
+                                        }
                                     }
                                 }
                             }
 
-                            BorderlessFeatheredBottomBar(
-                                selectedTab = activeTab,
-                                onTabSelected = { appVm.selectMainTab(it) },
-                                onActiveTabReselected = {
-                                    when (activeTab) {
-                                        MainAppTab.EXPLORE -> browseScrollTopNonce++
-                                        MainAppTab.FAVORITES -> favScrollTopNonce++
-                                        MainAppTab.USER -> userScrollTopNonce++
-                                    }
-                                },
+                            val showBottomBar = !uiPrefs.hideBottomNavBar &&
+                                !(MainAppTab.fromIndex(pagerState.currentPage) == MainAppTab.FAVORITES && favSelectionMode)
+                            AnimatedVisibility(
+                                visible = showBottomBar,
+                                enter = fadeIn(tween(160)),
+                                exit = fadeOut(tween(120)),
                                 modifier = Modifier.align(Alignment.BottomCenter),
-                            )
+                            ) {
+                                val livePagerPos = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                                    .coerceIn(0f, MainAppTab.ordered.lastIndex.toFloat())
+                                BorderlessFeatheredBottomBar(
+                                    selectedTab = MainAppTab.fromIndex(pagerState.currentPage),
+                                    pagerPosition = livePagerPos,
+                                    onTabSelected = { target ->
+                                        appVm.selectMainTab(target)
+                                        tabScope.launch {
+                                            pagerState.animateScrollToPage(
+                                                page = target.index,
+                                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                                            )
+                                        }
+                                    },
+                                    onActiveTabReselected = {
+                                        when (MainAppTab.fromIndex(pagerState.currentPage)) {
+                                            MainAppTab.EXPLORE -> browseScrollTopNonce++
+                                            MainAppTab.FAVORITES -> favScrollTopNonce++
+                                            MainAppTab.USER -> userScrollTopNonce++
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
 
-                    IgonsoRoute.Search -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
-                        SearchScreen(
+                    IgonsoRoute.Downloads -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                        DownloadsScreen(
                             controller = controller,
                             onBack = { popRoute() },
-                            onSearchSubmitted = { popToMainTab(MainAppTab.EXPLORE) },
+                            onOpenDetail = { gid, token, coverUrl ->
+                                pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
+                            },
+                            onOpenOfflineRead = { task, startPage ->
+                                controller.openOfflineReader(task, startPage)
+                                pushRoute(IgonsoRoute.Reader)
+                            },
+                        )
+                    }
+
+                    IgonsoRoute.Bookmarks -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                        BookmarksScreen(
+                            controller = controller,
+                            onBack = { popRoute() },
+                            onOpenBookmark = { bm ->
+                                controller.openBookmarkDirectly(
+                                    bookmark = bm,
+                                    onOpenReaderRoute = { pushRoute(IgonsoRoute.Reader) },
+                                    onOpenDetailFallback = { g, t, c -> pushRoute(IgonsoRoute.Detail(g, t, c)) },
+                                )
+                            },
+                            onApplyQuickSearch = { bm ->
+                                openQuickSearchBookmark(bm, preferStackedList = true)
+                            },
+                            onEditQuickSearch = { bm ->
+                                openEditQuickSearchBookmark(bm)
+                            },
+                        )
+                    }
+
+                    IgonsoRoute.History -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                        HistoryScreen(
+                            controller = controller,
+                            onBack = { popRoute() },
+                            onOpenDetail = { gid, token, coverUrl ->
+                                pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
+                            },
+                        )
+                    }
+
+                    IgonsoRoute.Settings -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                        SettingsScreen(
+                            controller = controller,
+                            devConsoleUnlocked = devConsoleUnlocked,
+                            onUnlockDevConsole = { devConsoleUnlocked = true },
+                            onBack = { popRoute() },
+                            onOpenLab = { pushRoute(IgonsoRoute.NetworkLab) },
+                            onOpenDevConsole = { pushRoute(IgonsoRoute.DevConsole) },
+                        )
+                    }
+
+                    IgonsoRoute.ContentFilter -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                        ContentFilterScreen(
+                            controller = controller,
+                            onBack = { popRoute() },
+                        )
+                    }
+
+                    IgonsoRoute.CommunityToplist -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                        CommunityToplistScreen(
+                            controller = controller,
+                            onBack = { popRoute() },
+                            onOpenUploader = { uploaderQuery, uploaderName ->
+                                pushRoute(
+                                    IgonsoRoute.GalleryList(
+                                        title = uploaderName,
+                                        keyword = uploaderQuery,
+                                    )
+                                )
+                            },
+                        )
+                    }
+
+                    is IgonsoRoute.Search -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                        SearchScreen(
+                            controller = controller,
+                            initialKeyword = current.initialKeyword,
+                            initialCategories = current.categoryNames?.mapNotNull { n ->
+                                runCatching { EhCategory.valueOf(n) }.getOrNull()
+                            }?.toSet(),
+                            initialMinRating = current.minRating,
+                            initialMinPages = current.minPages,
+                            initialMaxPages = current.maxPages,
+                            initialShowExpunged = current.showExpunged,
+                            editingBookmarkId = current.editingBookmarkId,
+                            onBack = { popRoute() },
+                            onSearchSubmitted = { query, categories, minRating, minPages, maxPages, showExpunged ->
+                                val title = if (query.isNotBlank()) formatTagDisplayTitle(query) else "筛选结果"
+                                pushRoute(
+                                    IgonsoRoute.GalleryList(
+                                        title = title,
+                                        keyword = query.trim(),
+                                        categoryNames = categories.map { it.name },
+                                        minRating = minRating,
+                                        minPages = minPages,
+                                        maxPages = maxPages,
+                                        showExpunged = showExpunged,
+                                    )
+                                )
+                            },
+                            onImageLookupSubmitted = { sessionId ->
+                                pushRoute(
+                                    IgonsoRoute.GalleryList(
+                                        title = "以图搜本结果",
+                                        imageLookupSessionId = sessionId,
+                                    )
+                                )
+                            },
                             onOpenGallery = { nextGid, nextToken, nextCover ->
                                 pushRoute(IgonsoRoute.Detail(nextGid, nextToken, nextCover))
                             },
                         )
+                    }
+
+                    is IgonsoRoute.GalleryList -> {
+                        val stateKey = galleryListStateKey(current, depth)
+                        key(stateKey) {
+                            saveableStateHolder.SaveableStateProvider(key = stateKey) {
+                                Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                                    GalleryListScreen(
+                                        controller = controller,
+                                        sessionKey = stateKey,
+                                        title = current.title,
+                                        keyword = current.keyword,
+                                        initialCategories = current.categoryNames.mapNotNull { n ->
+                                            runCatching { EhCategory.valueOf(n) }.getOrNull()
+                                        }.toSet(),
+                                        initialMinRating = current.minRating,
+                                        initialMinPages = current.minPages,
+                                        initialMaxPages = current.maxPages,
+                                        initialShowExpunged = current.showExpunged,
+                                        initialOnlyChinese = current.onlyChineseOverride,
+                                        initialHideAi = current.hideAiOverride,
+                                        initialJump = current.jump,
+                                        initialRange = current.range,
+                                        initialResumeCursor = current.resumeCursor,
+                                        imageLookupSessionId = current.imageLookupSessionId,
+                                        onBack = { popRoute() },
+                                        onOpenDetail = { nextGid, nextToken, nextCover ->
+                                            pushRoute(IgonsoRoute.Detail(nextGid, nextToken, nextCover))
+                                        },
+                                        onOpenSearchWithContext = { kw, cats, rating, minP, maxP, expunged ->
+                                            pushRoute(
+                                                IgonsoRoute.Search(
+                                                    initialKeyword = if (kw.isBlank()) "" else "${kw.trim()} ",
+                                                    categoryNames = cats.map { it.name },
+                                                    minRating = rating,
+                                                    minPages = minP,
+                                                    maxPages = maxP,
+                                                    showExpunged = expunged,
+                                                )
+                                            )
+                                        },
+                                        onOpenBookmark = { bm -> openQuickSearchBookmark(bm, preferStackedList = true) },
+                                        onEditBookmark = { bm -> openEditQuickSearchBookmark(bm) },
+                                        onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     is IgonsoRoute.Detail -> {
@@ -881,8 +1381,15 @@ fun IgonsoAppRoot(
                                         pushRoute(IgonsoRoute.Reader)
                                     },
                                     onSearchTag = { tagQuery ->
-                                        controller.submitSearch(tagQuery)
-                                        popToMainTab(MainAppTab.EXPLORE)
+                                        pushRoute(
+                                            IgonsoRoute.GalleryList(
+                                                title = formatTagDisplayTitle(tagQuery),
+                                                keyword = tagQuery,
+                                            )
+                                        )
+                                    },
+                                    onOpenSearchWithQuery = { seedQuery ->
+                                        pushRoute(IgonsoRoute.Search(initialKeyword = seedQuery))
                                     },
                                     onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
                                 )
@@ -893,6 +1400,11 @@ fun IgonsoAppRoot(
                     // ReaderScreen is 100% edge-to-edge true immersive fullscreen (handles its own insets & HUD safe areas!)
                     IgonsoRoute.Reader -> {
                         if (restoringReader || readerState.gid == 0L) {
+                            LaunchedEffect(readerState.gid, restoringReader) {
+                                if (readerState.gid == 0L && !restoringReader) {
+                                    appVm.ensureReaderSessionRestoredIfNeeded()
+                                }
+                            }
                             ReaderRestoringPlaceholder(onCancel = { popRoute() })
                         } else {
                             key(readerState.gid) {
@@ -901,7 +1413,25 @@ fun IgonsoAppRoot(
                                     volumeKeyEvents = volumeKeyEvents,
                                     onBack = { popRoute() },
                                     onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
-                                    onReverseImageSearchDone = { popToMainTab(MainAppTab.EXPLORE) },
+                                    onReverseImageSearchSession = { sessionId ->
+                                        pushRoute(
+                                            IgonsoRoute.GalleryList(
+                                                title = "以图搜本结果",
+                                                imageLookupSessionId = sessionId,
+                                            )
+                                        )
+                                    },
+                                    onOpenSimilarSearch = { query ->
+                                        pushRoute(
+                                            IgonsoRoute.GalleryList(
+                                                title = formatTagDisplayTitle(query),
+                                                keyword = query,
+                                            )
+                                        )
+                                    },
+                                    onOpenVersionGallery = { nextGid, nextToken ->
+                                        pushRoute(IgonsoRoute.Detail(nextGid, nextToken))
+                                    },
                                 )
                             }
                         }
@@ -910,10 +1440,8 @@ fun IgonsoAppRoot(
                     IgonsoRoute.NetworkLab -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
                         NetworkLabScreen(
                             controller = controller,
-                            showDevConsole = devConsoleUnlocked,
                             onBack = { popRoute() },
-                            onOpenWebLogin = { pushRoute(IgonsoRoute.WebLogin) },
-                            onOpenDevConsole = { pushRoute(IgonsoRoute.DevConsole) },
+                            onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
                         )
                     }
 
@@ -941,6 +1469,73 @@ fun IgonsoAppRoot(
                             },
                             onBack = { popRoute() },
                         )
+                    }
+                }
+            }
+
+            // EhViewer-style Clipboard Gallery Link Sniffer Pill (non-intrusive, hidden inside Reader & Lock)
+            val clipHint by appVm.clipboardGalleryHint.collectAsState()
+            AnimatedVisibility(
+                visible = clipHint != null && !isLocked && currentRoute !is IgonsoRoute.Reader,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = if (currentRoute is IgonsoRoute.MainTabs) 72.dp else 16.dp),
+            ) {
+                clipHint?.let { (clipGid, clipToken, rawText) ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Link,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "检测到剪贴板画廊链接",
+                                    color = OledColors.TextPrimary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "#$clipGid",
+                                    color = OledColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    appVm.lastHandledClipboardText = rawText
+                                    appVm.clipboardGalleryHint.value = null
+                                    pushRoute(IgonsoRoute.Detail(clipGid, clipToken))
+                                },
+                            ) {
+                                Text("打开", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                            IconButton(
+                                onClick = {
+                                    appVm.lastHandledClipboardText = rawText
+                                    appVm.clipboardGalleryHint.value = null
+                                },
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "忽略", tint = OledColors.TextSecondary, modifier = Modifier.size(16.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -994,6 +1589,7 @@ private fun AppLockOverlay(
     LaunchedEffect(Unit) {
         onRequestUnlock()
     }
+    val primary = MaterialTheme.colorScheme.primary
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1013,34 +1609,47 @@ private fun AppLockOverlay(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Surface(
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                border = BorderStroke(1.dp, specularRimBrush(accent = MaterialTheme.colorScheme.primary)),
-                modifier = Modifier.size(76.dp).clip(CircleShape),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.size(80.dp).clip(CircleShape),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         Icons.Rounded.Fingerprint,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = primary,
                         modifier = Modifier.size(40.dp),
                     )
                 }
             }
-            Text("Igonso 已锁定", color = OledColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-            Text("隐私应用锁保护中，验证身份后继续阅读", color = OledColors.TextSecondary, fontSize = 12.sp)
-            if (errorText.isNotBlank()) {
-                Text(errorText, color = OledColors.Danger, fontSize = 12.sp)
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("IGONSO", color = primary, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                Text("隐私画廊已锁定", color = OledColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                Text("生物识别或系统密码验证后恢复阅读", color = OledColors.TextSecondary, fontSize = 12.sp)
             }
-            Spacer(Modifier.height(6.dp))
+            if (errorText.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = OledColors.Danger.copy(alpha = 0.14f),
+                ) {
+                    Text(
+                        text = errorText,
+                        color = OledColors.Danger,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
             Button(
                 onClick = onRequestUnlock,
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.height(44.dp),
             ) {
-                Text("点击验证解锁", fontWeight = FontWeight.SemiBold)
+                Text("验证身份解锁", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
             }
         }
     }

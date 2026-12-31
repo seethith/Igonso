@@ -11,6 +11,7 @@ import java.net.InetAddress
 import java.net.Proxy
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -52,6 +53,17 @@ class EhDohDns(
     }
     private val bootstrapClients = ConcurrentHashMap<String, OkHttpClient>()
     private val serverCooldownUntilMs = ConcurrentHashMap<String, Long>()
+    private val hathRaceExecutor = Executors.newFixedThreadPool(8) { r ->
+        Thread(r, "igonso-hath-dns-race").apply { isDaemon = true }
+    }
+    // Separate pool for parallel TYPE_AAAA queries when preferIpv6=true to prevent thread-pool starvation deadlock!
+    private val aaaaParallelExecutor = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "igonso-doh-aaaa").apply { isDaemon = true }
+    }
+    private val prewarmExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "igonso-dns-prewarm").apply { isDaemon = true }
+    }
+    private val prewarmingHosts = ConcurrentHashMap.newKeySet<String>()
 
     // Global circuit breaker when all DoH servers fail
     private val consecutiveDohFailures = AtomicInteger(0)
@@ -64,11 +76,45 @@ class EhDohDns(
         dohCircuitOpenUntilMs.set(0L)
     }
 
+    fun close() {
+        runCatching { hathRaceExecutor.shutdownNow() }
+        runCatching { aaaaParallelExecutor.shutdownNow() }
+        runCatching { prewarmExecutor.shutdownNow() }
+        bootstrapClients.values.forEach { client ->
+            runCatching { client.connectionPool.evictAll() }
+        }
+        bootstrapClients.clear()
+        runCatching { sharedBootstrapDispatcher.executorService.shutdownNow() }
+    }
+
     fun cacheSize(): Int = cache.size
 
     fun lastTraceFor(hostname: String): EhDnsTrace? = lastTraces[hostname.trim().lowercase()]
 
     fun isDohCircuitOpen(): Boolean = nowMillis() < dohCircuitOpenUntilMs.get()
+
+    /**
+     * Asynchronously pre-resolves an upcoming `*.hath.network` host into the DNS cache during
+     * metadata lookahead (zero image quota spent) so DNS latency is 0ms when the page downloads!
+     */
+    fun prewarmHostAsync(hostname: String) {
+        val normalized = hostname.trim().lowercase()
+        if (normalized.isBlank() || isIpLiteral(normalized) || !EhBuiltinHosts.isHathHost(normalized)) return
+        val cached = cache[normalized]
+        if (cached != null && nowMillis() < cached.expiresAtMs) return
+        if (!prewarmingHosts.add(normalized)) return
+        runCatching {
+            prewarmExecutor.execute {
+                try {
+                    runCatching { lookup(normalized) }
+                } finally {
+                    prewarmingHosts.remove(normalized)
+                }
+            }
+        }.onFailure {
+            prewarmingHosts.remove(normalized)
+        }
+    }
 
     /**
      * Queries active DoH servers directly (bypassing built-in IP pool & local cache) and filters
@@ -126,37 +172,29 @@ class EhDohDns(
             return ranked
         }
 
-        // 3. Fast path for `*.hath.network` with DoH fallback on local DNS failure
-        if (EhBuiltinHosts.isHathHost(normalized)) {
-            val sys = runCatching { filterIpFamily(fallbackSystemDns.lookup(hostname)) }.getOrNull()
-            if (!sys.isNullOrEmpty()) {
-                putCacheEntry(
-                    normalized,
-                    CacheEntry(
-                        addresses = sys,
-                        expiresAtMs = now + HATH_DNS_CACHE_MS,
-                        cachedAtMs = now,
-                    ),
-                )
-                recordTrace(normalized, EhDnsResolutionSource.HATH_FAST_DNS, sys)
-                return sys
-            }
-        }
-
-        if (!dohEnabledProvider() || now < dohCircuitOpenUntilMs.get()) {
-            val sys = filterIpFamily(fallbackSystemDns.lookup(hostname))
-            return guardAgainstPoison(normalized, sys, EhDnsResolutionSource.SYSTEM_DNS)
-        }
-
+        // Single-flight deduplication per stripe so concurrent requests to the same host share ONE lookup/race!
         val lock = inFlightStripes[(normalized.hashCode() and 0x7fffffff) % inFlightStripes.size]
         synchronized(lock) {
+            val nowInner = nowMillis()
             val recheck = cache[normalized]
-            if (recheck != null && nowMillis() < recheck.expiresAtMs) {
+            if (recheck != null && nowInner < recheck.expiresAtMs) {
                 val ranked = ipRanker.sortAddresses(recheck.addresses)
                 recordTrace(normalized, EhDnsResolutionSource.DOH_CACHE, ranked)
                 return ranked
             }
-            if (nowMillis() < dohCircuitOpenUntilMs.get()) {
+
+            // 3. Fast path for `*.hath.network`: 150ms delayed System-DNS vs DoH race (deduplicated inside lock!).
+            // Preserves 3-13ms local router/ISP DNS cache hits while rescuing 2-5s cold UDP 53 stalls via DoH.
+            if (EhBuiltinHosts.isHathHost(normalized)) {
+                when (val raceOutcome = resolveHathWithDelayedDohRace(hostname, normalized, nowInner)) {
+                    is HathRaceOutcome.Resolved -> return raceOutcome.addresses
+                    is HathRaceOutcome.NxDomain -> throw raceOutcome.error
+                    is HathRaceOutcome.FailedAfterDoh -> return staleOrSystemFallback(normalized, recheck)
+                    HathRaceOutcome.NotAttempted -> Unit
+                }
+            }
+
+            if (!dohEnabledProvider() || nowInner < dohCircuitOpenUntilMs.get()) {
                 val sys = filterIpFamily(fallbackSystemDns.lookup(hostname))
                 return guardAgainstPoison(normalized, sys, EhDnsResolutionSource.SYSTEM_DNS)
             }
@@ -182,7 +220,7 @@ class EhDohDns(
                     }
                     safe
                 } else {
-                    staleOrSystemFallback(normalized, cached)
+                    staleOrSystemFallback(normalized, recheck)
                 }
             } catch (nx: DohNxDomainException) {
                 // Authoritative NXDOMAIN proves the DoH server is healthy — NEVER trip the circuit breaker!
@@ -192,9 +230,84 @@ class EhDohDns(
                 if (consecutiveDohFailures.incrementAndGet() >= DOH_CIRCUIT_THRESHOLD) {
                     dohCircuitOpenUntilMs.set(nowMillis() + DOH_CIRCUIT_COOLDOWN_MS)
                 }
-                staleOrSystemFallback(normalized, cached)
+                staleOrSystemFallback(normalized, recheck)
             }
         }
+    }
+
+    private sealed interface HathRaceOutcome {
+        data class Resolved(val addresses: List<InetAddress>) : HathRaceOutcome
+        data class NxDomain(val error: DohNxDomainException) : HathRaceOutcome
+        data object FailedAfterDoh : HathRaceOutcome
+        data object NotAttempted : HathRaceOutcome
+    }
+
+    private fun resolveHathWithDelayedDohRace(
+        hostname: String,
+        normalized: String,
+        now: Long,
+    ): HathRaceOutcome {
+        val canUseDoh = dohEnabledProvider() && now >= dohCircuitOpenUntilMs.get()
+        if (!canUseDoh) {
+            val sys = runCatching { filterIpFamily(fallbackSystemDns.lookup(hostname)) }.getOrNull()
+            if (!sys.isNullOrEmpty()) {
+                putCacheEntry(normalized, CacheEntry(sys, now + HATH_DNS_CACHE_MS, now))
+                recordTrace(normalized, EhDnsResolutionSource.HATH_FAST_DNS, sys)
+                return HathRaceOutcome.Resolved(sys)
+            }
+            return HathRaceOutcome.NotAttempted
+        }
+
+        val winner = java.util.concurrent.CompletableFuture<Pair<List<InetAddress>, EhDnsResolutionSource>>()
+        val nxError = java.util.concurrent.atomic.AtomicReference<DohNxDomainException?>(null)
+        val sysFuture = hathRaceExecutor.submit {
+            val sys = runCatching { filterIpFamily(fallbackSystemDns.lookup(hostname)) }.getOrNull()
+            if (!sys.isNullOrEmpty()) {
+                winner.complete(sys to EhDnsResolutionSource.HATH_FAST_DNS)
+            }
+        }
+
+        // Fast path: if local System DNS answers within 150ms, return immediately with ZERO DoH call!
+        val fastSys = runCatching { winner.get(HATH_SYSTEM_DNS_HEADSTART_MS, TimeUnit.MILLISECONDS) }.getOrNull()
+        if (fastSys != null) {
+            val (addrs, src) = fastSys
+            putCacheEntry(normalized, CacheEntry(addrs, now + HATH_DNS_CACHE_MS, now))
+            recordTrace(normalized, src, addrs)
+            return HathRaceOutcome.Resolved(addrs)
+        }
+
+        // Local DNS stalled > 150ms: launch DoH in parallel and take whichever finishes first!
+        val dohFuture = hathRaceExecutor.submit {
+            try {
+                val doh = queryDoh(normalized).map { it.address }.let { filterIpFamily(it) }
+                if (doh.isNotEmpty()) {
+                    consecutiveDohFailures.set(0)
+                    winner.complete(doh to EhDnsResolutionSource.DOH)
+                }
+            } catch (nx: DohNxDomainException) {
+                consecutiveDohFailures.set(0)
+                nxError.set(nx)
+                winner.completeExceptionally(nx)
+            } catch (_: Throwable) {
+            }
+        }
+
+        val raced = try {
+            winner.get(HATH_DNS_RACE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            null
+        }
+        if (raced != null) {
+            val (addrs, src) = raced
+            if (src == EhDnsResolutionSource.DOH) sysFuture.cancel(true) else dohFuture.cancel(true)
+            putCacheEntry(normalized, CacheEntry(addrs, now + HATH_DNS_CACHE_MS, now))
+            recordTrace(normalized, src, addrs)
+            return HathRaceOutcome.Resolved(addrs)
+        }
+        sysFuture.cancel(true)
+        dohFuture.cancel(true)
+        nxError.get()?.let { return HathRaceOutcome.NxDomain(it) }
+        return HathRaceOutcome.FailedAfterDoh
     }
 
     private fun guardAgainstPoison(
@@ -279,11 +392,18 @@ class EhDohDns(
             try {
                 val client = getOrCreateBootstrapClient(server)
                 val records = mutableListOf<DohDnsRecord>()
-                records += executeWireQuery(client, server.endpointUrl, hostname, DohPacketParser.TYPE_A)
                 if (preferIpv6Provider()) {
-                    runCatching {
-                        records += executeWireQuery(client, server.endpointUrl, hostname, DohPacketParser.TYPE_AAAA)
+                    // Parallel A + AAAA wire queries on a dedicated pool (prevents starvation deadlock with hathRaceExecutor!).
+                    val aaaaFuture = aaaaParallelExecutor.submit<List<DohDnsRecord>> {
+                        runCatching {
+                            executeWireQuery(client, server.endpointUrl, hostname, DohPacketParser.TYPE_AAAA)
+                        }.getOrDefault(emptyList())
                     }
+                    val aRecords = executeWireQuery(client, server.endpointUrl, hostname, DohPacketParser.TYPE_A)
+                    records += aRecords
+                    records += runCatching { aaaaFuture.get(1_800L, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+                } else {
+                    records += executeWireQuery(client, server.endpointUrl, hostname, DohPacketParser.TYPE_A)
                 }
                 if (records.isNotEmpty()) {
                     serverCooldownUntilMs.remove(serverKey)
@@ -399,6 +519,8 @@ class EhDohDns(
         private val DNS_MESSAGE_MEDIA_TYPE = "application/dns-message".toMediaType()
         private const val MAX_STALE_MS = 24L * 60L * 60L * 1_000L
         private const val HATH_DNS_CACHE_MS = 10L * 60L * 1_000L
+        private const val HATH_SYSTEM_DNS_HEADSTART_MS = 150L
+        private const val HATH_DNS_RACE_TIMEOUT_MS = 2_200L
         private const val DOH_CIRCUIT_THRESHOLD = 2
         private const val DOH_CIRCUIT_COOLDOWN_MS = 5L * 60L * 1_000L
         private const val SERVER_COOLDOWN_MS = 5L * 60L * 1_000L

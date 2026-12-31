@@ -598,20 +598,22 @@ object EhDohProber {
         builtinEhDohServers.map { server ->
             async(Dispatchers.IO) {
                 val t0 = System.nanoTime()
+                val dns = EhDohDns(
+                    dohEnabledProvider = { true },
+                    dohServerProvider = { server },
+                    useBuiltinHostsProvider = { false },
+                    fallbackSystemDns = okhttp3.Dns { throw IOException("No fallback during probe") },
+                    enableFailover = false,
+                )
                 try {
-                    val dns = EhDohDns(
-                        dohEnabledProvider = { true },
-                        dohServerProvider = { server },
-                        useBuiltinHostsProvider = { false },
-                        fallbackSystemDns = okhttp3.Dns { throw IOException("No fallback during probe") },
-                        enableFailover = false,
-                    )
                     val ips = dns.lookup(testDomain).mapNotNull { it.hostAddress }
                     val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
                     EhDohProbeEntry(server.id, server.name, ips.isNotEmpty(), ms, ips)
                 } catch (e: Exception) {
                     val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
                     EhDohProbeEntry(server.id, server.name, false, ms, emptyList(), e.message ?: e::class.java.simpleName)
+                } finally {
+                    dns.close()
                 }
             }
         }.awaitAll()

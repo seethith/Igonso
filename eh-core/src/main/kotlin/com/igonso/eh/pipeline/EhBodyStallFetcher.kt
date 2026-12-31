@@ -18,6 +18,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -56,9 +57,10 @@ data class EhDownloadedFile(
  */
 class EhBodyStallFetcher(
     private val clientProvider: () -> OkHttpClient,
-    private val headersTimeoutMs: Long = 4_500L,
+    private val urlClientProvider: ((String) -> OkHttpClient)? = null,
+    private val headersTimeoutMs: Long = DEFAULT_HEADERS_TIMEOUT_MS,
     private val fallbackHeadersTimeoutMs: Long = 8_500L,
-    private val tlsHandshakeTimeoutMs: Long = 3_600L,
+    private val tlsHandshakeTimeoutMs: Long = DEFAULT_TLS_TIMEOUT_MS,
     private val fallbackTlsHandshakeTimeoutMs: Long = 6_000L,
     private val bodyStallGraceMs: Long = 1_500L,
     private val bodyStallMinBytesPerSec: Long = 55L * 1024L,
@@ -78,6 +80,7 @@ class EhBodyStallFetcher(
         relaxWatchdogs: Boolean = false,
         disableBodyStall: Boolean = false,
         overrideClient: OkHttpClient? = null,
+        onPermitAcquired: (() -> Unit)? = null,
         onBodyProgress: ((bytesRead: Long, contentLength: Long, elapsedMs: Long) -> Unit)? = null,
     ): EhDownloadedFile {
         var permit: EhNetworkPermit? = null
@@ -89,12 +92,15 @@ class EhBodyStallFetcher(
         try {
             permit = acquirePermit()
             if (shouldPreempt()) throw EhBackgroundPreempted()
+            onPermitAcquired?.invoke()
 
             val startedAt = clockMillis()
             val phaseTag = HathCallPhaseTag()
             val useRelaxed = relaxWatchdogs || attemptIndex >= 2
-            val effectiveHeadersTimeout = if (useRelaxed) fallbackHeadersTimeoutMs else headersTimeoutMs
-            val effectiveTlsTimeout = if (useRelaxed) fallbackTlsHandshakeTimeoutMs else tlsHandshakeTimeoutMs
+            val (effectiveHeadersTimeout, effectiveTlsTimeout) = resolvePortAwareTimeouts(
+                url = url,
+                useRelaxed = useRelaxed,
+            )
             val effectiveStallGrace = if (useRelaxed) fallbackBodyStallGraceMs else bodyStallGraceMs
             val effectiveStallMinRate = if (useRelaxed) fallbackBodyStallMinBytesPerSec else bodyStallMinBytesPerSec
             val req = Request.Builder()
@@ -106,7 +112,7 @@ class EhBodyStallFetcher(
                 .header("Referer", referer)
                 .build()
 
-            val baseClient = overrideClient ?: clientProvider()
+            val baseClient = overrideClient ?: urlClientProvider?.invoke(url) ?: clientProvider()
             val effectiveClient = if (disableBodyStall && overrideClient == null) {
                 // Slow-alive rescue / final attempt: keep readTimeout >= fallbackHeadersTimeoutMs (9.5s)
                 // and callTimeout=45s so genuine 15-150KB/s streams finish cleanly while ZOMBIE_IDLE_MS=4.5s
@@ -163,35 +169,56 @@ class EhBodyStallFetcher(
                     }
                 }
                 val watchdog = launch(start = CoroutineStart.UNDISPATCHED) {
+                    var windowStartMs = bodyStart
+                    var windowStartBytes = 0L
+                    var recentRate = -1L
                     try {
                         while (isActive && !finished.get()) {
-                            if (shouldPreempt()) {
-                                preempted.set(true)
-                                call.cancel()
-                                break
-                            }
+                            // NEVER preempt once HTTP 200 headers arrived (quota & TLS handshake are already paid!):
+                            // letting the body stream finish avoids discarding 80%-downloaded prefetches!
                             val now = clockMillis()
                             val readNow = bytesRead.get()
                             val realElapsed = (now - bodyStart).coerceAtLeast(1L)
                             onBodyProgress?.invoke(readNow, contentLength, realElapsed)
-                            val rate = (readNow * 1_000L) / realElapsed
+                            val avgRate = (readNow * 1_000L) / realElapsed
+                            val windowElapsed = now - windowStartMs
+                            if (windowElapsed >= SLIDING_WINDOW_MS) {
+                                recentRate = ((readNow - windowStartBytes).coerceAtLeast(0L) * 1_000L) / windowElapsed.coerceAtLeast(1L)
+                                windowStartMs = now
+                                windowStartBytes = readNow
+                            }
+                            val effectiveRecentRate = if (recentRate >= 0L) recentRate else avgRate
                             val remaining = if (contentLength > 0L) {
                                 (contentLength - readNow).coerceAtLeast(0L)
                             } else {
                                 Long.MAX_VALUE
                             }
+                            val idleMs = now - lastByteAt.get()
                             if (disableBodyStall) {
-                                val idleMs = now - lastByteAt.get()
                                 val isTrueZombie = idleMs >= ZOMBIE_IDLE_MS ||
-                                    (realElapsed >= ZOMBIE_GRACE_MS && rate < ZOMBIE_MIN_BYTES_PER_SEC && remaining >= bodyStallMinRemainingBytes)
+                                    (realElapsed >= ZOMBIE_GRACE_MS && avgRate < ZOMBIE_MIN_BYTES_PER_SEC && remaining >= bodyStallMinRemainingBytes)
                                 if (isTrueZombie) {
-                                    stalledRate.set(rate)
+                                    stalledRate.set(avgRate)
                                     call.cancel()
                                     break
                                 }
                             } else if (effectiveStallGrace > 0L && realElapsed >= effectiveStallGrace) {
-                                if (rate < effectiveStallMinRate && remaining >= bodyStallMinRemainingBytes) {
-                                    stalledRate.set(rate)
+                                // 1. Zero-byte zombie stream (no new bytes for >= 2.5s): abort fast!
+                                val zombieCut = idleMs >= ACTIVE_ZOMBIE_IDLE_MS && remaining >= bodyStallMinRemainingBytes
+                                // 2. Slow stream: protect streams that are almost done (ETA <= 6.5s) so we never
+                                // kill an alive evening-peak node only to burn 4-5s + extra quota switching!
+                                val etaMs = if (contentLength > 0L && effectiveRecentRate >= ETA_MIN_ALIVE_BPS) {
+                                    (remaining * 1_000L) / effectiveRecentRate
+                                } else {
+                                    Long.MAX_VALUE
+                                }
+                                val protectedByEta = contentLength > 0L && etaMs <= ETA_PROTECT_MAX_MS
+                                val slowCut = !protectedByEta &&
+                                    avgRate < effectiveStallMinRate &&
+                                    effectiveRecentRate < effectiveStallMinRate &&
+                                    remaining >= bodyStallMinRemainingBytes
+                                if (zombieCut || slowCut) {
+                                    stalledRate.set(if (zombieCut) 0L else minOf(avgRate, effectiveRecentRate))
                                     call.cancel()
                                     break
                                 }
@@ -205,7 +232,7 @@ class EhBodyStallFetcher(
                     }
                 }
                 try {
-                    streamToFile(response, tempFile, bytesRead, lastByteAt, shouldPreempt, preempted, call)
+                    streamToFile(response, tempFile, bytesRead, lastByteAt)
                 } finally {
                     finished.set(true)
                     cancelHandle?.dispose()
@@ -327,20 +354,12 @@ class EhBodyStallFetcher(
         target: File,
         bytesRead: AtomicLong,
         lastByteAt: AtomicLong,
-        shouldPreempt: () -> Boolean,
-        preempted: AtomicBoolean,
-        call: Call,
     ): Long = runInterruptible(Dispatchers.IO) {
         val buffer = ByteArray(16 * 1024)
         var total = 0L
         FileOutputStream(target).use { out ->
             response.body.byteStream().use { input ->
                 while (true) {
-                    if (shouldPreempt()) {
-                        preempted.set(true)
-                        call.cancel()
-                        throw EhBackgroundPreempted()
-                    }
                     val n = input.read(buffer)
                     if (n < 0) break
                     if (n == 0) continue
@@ -358,6 +377,28 @@ class EhBodyStallFetcher(
         total
     }
 
+    /**
+     * Port-differentiated timeouts (only applied on default production thresholds so custom test overrides stay exact):
+     * - Standard ports (`80/443/8080/8443`): slightly more tolerant (`5.0s` headers / `4.2s` TLS) to avoid false kills on EU/US nodes.
+     * - Non-standard high ports (e.g. `:19977`, `:30005`): fast-fail (`3.0s` headers / `2.5s` TLS) because domestic ISPs frequently blackhole high ports.
+     */
+    internal fun resolvePortAwareTimeouts(url: String, useRelaxed: Boolean): Pair<Long, Long> {
+        if (useRelaxed) return fallbackHeadersTimeoutMs to fallbackTlsHandshakeTimeoutMs
+        if (headersTimeoutMs != DEFAULT_HEADERS_TIMEOUT_MS || tlsHandshakeTimeoutMs != DEFAULT_TLS_TIMEOUT_MS) {
+            return headersTimeoutMs to tlsHandshakeTimeoutMs
+        }
+        val parsed = url.toHttpUrlOrNull() ?: return headersTimeoutMs to tlsHandshakeTimeoutMs
+        val host = parsed.host.lowercase()
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1") {
+            return headersTimeoutMs to tlsHandshakeTimeoutMs
+        }
+        return if (parsed.port in STANDARD_PORTS) {
+            STANDARD_PORT_HEADERS_TIMEOUT_MS to STANDARD_PORT_TLS_TIMEOUT_MS
+        } else {
+            HIGH_PORT_HEADERS_TIMEOUT_MS to HIGH_PORT_TLS_TIMEOUT_MS
+        }
+    }
+
     private fun looksLikeHtmlErrorPayload(buf: ByteArray, len: Int): Boolean {
         val sampleLen = len.coerceAtMost(64)
         var i = 0
@@ -372,8 +413,19 @@ class EhBodyStallFetcher(
     }
 
     private companion object {
+        private val STANDARD_PORTS = setOf(80, 443, 8080, 8443)
+        private const val DEFAULT_HEADERS_TIMEOUT_MS = 4_500L
+        private const val DEFAULT_TLS_TIMEOUT_MS = 3_600L
+        private const val STANDARD_PORT_HEADERS_TIMEOUT_MS = 5_000L
+        private const val STANDARD_PORT_TLS_TIMEOUT_MS = 4_200L
+        private const val HIGH_PORT_HEADERS_TIMEOUT_MS = 3_000L
+        private const val HIGH_PORT_TLS_TIMEOUT_MS = 2_500L
         private const val HEADER_MONITOR_MS = 120L
         private const val WATCHDOG_POLL_MS = 120L
+        private const val SLIDING_WINDOW_MS = 1_200L
+        private const val ACTIVE_ZOMBIE_IDLE_MS = 2_500L
+        private const val ETA_MIN_ALIVE_BPS = 10L * 1024L
+        private const val ETA_PROTECT_MAX_MS = 6_500L
         private const val ZOMBIE_IDLE_MS = 4_500L
         private const val ZOMBIE_GRACE_MS = 4_500L
         private const val ZOMBIE_MIN_BYTES_PER_SEC = 4L * 1024L

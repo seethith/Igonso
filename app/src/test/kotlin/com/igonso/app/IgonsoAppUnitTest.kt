@@ -110,4 +110,171 @@ class IgonsoAppUnitTest {
             .toList()
         assertTrue("eh-core must stay pure JVM, found: $violations", violations.isEmpty())
     }
+
+    @Test
+    fun similarGalleryQueryExtractsCoreTitleSafelyWithoutRegexCrash() {
+        val d = com.igonso.eh.model.GalleryDetail(
+            gid = 1001L,
+            token = "abcdef1234",
+            title = "(C105) [Circle Name (Artist)] Cool Manga Title {Uncensored} [Chinese] 【汉化】",
+            tagsByNamespace = mapOf("artist" to listOf("artist name")),
+        )
+        assertEquals("Cool Manga Title", com.igonso.app.ui.screens.buildSimilarGalleryQuery(d))
+
+        val onlyBrackets = com.igonso.eh.model.GalleryDetail(
+            gid = 1002L,
+            token = "abcdef1234",
+            title = "[Tag Only] (Event)",
+            tagsByNamespace = mapOf("artist" to listOf("some artist")),
+        )
+        assertEquals("artist:\"some artist$\"", com.igonso.app.ui.screens.buildSimilarGalleryQuery(onlyBrackets))
+    }
+
+    @Test
+    fun searchQueryTokenParserPreservesQuotedMultiWordTagsAndRemovesCleanly() {
+        val raw = """parody:"goddess of victory nikke$" -other:"ai generated$" language:chinese$ solo"""
+        val tokens = com.igonso.app.ui.screens.parseSearchQueryTokens(raw)
+        assertEquals(
+            listOf(
+                """parody:"goddess of victory nikke$"""",
+                """-other:"ai generated$"""",
+                "language:chinese$",
+                "solo",
+            ),
+            tokens,
+        )
+        assertEquals(
+            """parody:"goddess of victory nikke$" language:chinese$ solo""",
+            com.igonso.app.ui.screens.removeSearchQueryToken(raw, 1),
+        )
+    }
+
+    @Test
+    fun adaptiveGridColumnsHonorFixedValuesAndScaleWithScreenWidth() {
+        assertEquals(2, com.igonso.app.ui.components.resolveGalleryGridColumns(0, 390))
+        assertEquals(3, com.igonso.app.ui.components.resolveGalleryGridColumns(0, 560))
+        assertEquals(5, com.igonso.app.ui.components.resolveGalleryGridColumns(0, 840))
+        assertEquals(1, com.igonso.app.ui.components.resolveGalleryGridColumns(1, 390))
+        assertEquals(4, com.igonso.app.ui.components.resolveGalleryGridColumns(4, 390))
+
+        assertEquals(4, com.igonso.app.ui.components.resolvePreviewGridColumns(0, 390))
+        assertEquals(6, com.igonso.app.ui.components.resolvePreviewGridColumns(0, 620))
+        assertEquals(2, com.igonso.app.ui.components.resolvePreviewGridColumns(2, 390))
+    }
+
+    @Test
+    fun splitSinglePageSlicesOrderWideSpreadsByReadingDirection() {
+        val rtl = com.igonso.app.ui.screens.reader.buildSplitSinglePageSlices(
+            totalPages = 3,
+            widePages = setOf(2),
+            isRtl = true,
+        )
+        assertEquals(
+            listOf(
+                1 to com.igonso.app.ui.screens.reader.PageHalfSlice.FULL,
+                2 to com.igonso.app.ui.screens.reader.PageHalfSlice.RIGHT,
+                2 to com.igonso.app.ui.screens.reader.PageHalfSlice.LEFT,
+                3 to com.igonso.app.ui.screens.reader.PageHalfSlice.FULL,
+            ),
+            rtl,
+        )
+        val ltr = com.igonso.app.ui.screens.reader.buildSplitSinglePageSlices(
+            totalPages = 2,
+            widePages = setOf(1),
+            isRtl = false,
+        )
+        assertEquals(
+            listOf(
+                1 to com.igonso.app.ui.screens.reader.PageHalfSlice.LEFT,
+                1 to com.igonso.app.ui.screens.reader.PageHalfSlice.RIGHT,
+                2 to com.igonso.app.ui.screens.reader.PageHalfSlice.FULL,
+            ),
+            ltr,
+        )
+    }
+
+    @Test
+    fun webDavSyncTwoWayMergePreservesNewestProgressAndUnionsBookmarks() {
+        val local = com.igonso.app.data.WebDavSyncSnapshot(
+            updatedAtMs = 1000L,
+            readProgress = mapOf(
+                10L to com.igonso.app.data.store.GalleryReadProgressDto(lastPage = 12, totalPages = 40, updatedAtMs = 900L),
+                20L to com.igonso.app.data.store.GalleryReadProgressDto(lastPage = 5, totalPages = 30, updatedAtMs = 500L),
+            ),
+            quickSearchBookmarks = listOf(
+                com.igonso.app.data.store.QuickSearchBookmarkDto(id = "bm1", name = "Local1", keyword = "a", createdAtMs = 100L),
+            ),
+            blockedTags = listOf("male:yaoi$"),
+        )
+        val remote = com.igonso.app.data.WebDavSyncSnapshot(
+            updatedAtMs = 1200L,
+            readProgress = mapOf(
+                10L to com.igonso.app.data.store.GalleryReadProgressDto(lastPage = 8, totalPages = 40, updatedAtMs = 700L),
+                20L to com.igonso.app.data.store.GalleryReadProgressDto(lastPage = 22, totalPages = 30, updatedAtMs = 1100L),
+                30L to com.igonso.app.data.store.GalleryReadProgressDto(lastPage = 3, totalPages = 20, updatedAtMs = 800L),
+            ),
+            quickSearchBookmarks = listOf(
+                com.igonso.app.data.store.QuickSearchBookmarkDto(id = "bm2", name = "Remote2", keyword = "b", createdAtMs = 200L),
+            ),
+            blockedTags = listOf("other:\"ai generated$\""),
+        )
+        val merged = com.igonso.app.data.mergeWebDavSyncSnapshots(local, remote)
+        assertEquals(12, merged.readProgress[10L]?.lastPage)
+        assertEquals(22, merged.readProgress[20L]?.lastPage)
+        assertEquals(3, merged.readProgress[30L]?.lastPage)
+        assertEquals(listOf("bm1", "bm2"), merged.quickSearchBookmarks.map { it.id })
+        assertEquals(setOf("male:yaoi$", "other:\"ai generated$\""), merged.blockedTags.toSet())
+    }
+
+    @Test
+    fun hitonseeFastScrollMathComputesSmoothContinuousFractionAndSubRowOffset() {
+        val fracMid = com.igonso.app.ui.components.computeGridScrollFraction(
+            firstVisibleItemIndex = 12,
+            firstVisibleItemScrollOffset = 150,
+            rowStridePx = 300,
+            viewportHeightPx = 900, // 3 rows visible
+            totalContentCount = 30, // 10 rows with 3 cols -> maxScrollRows = 7
+            headerOffset = 0,
+            columns = 3,
+        )
+        // row 4 + 0.5 subRow = 4.5 / 7.0
+        assertEquals(4.5f / 7f, fracMid, 0.001f)
+
+        val (targetIdx, subPx) = com.igonso.app.ui.components.computeDragScrollTarget(
+            fraction = 4.5f / 7f,
+            rowStridePx = 300,
+            viewportHeightPx = 900,
+            totalContentCount = 30,
+            headerOffset = 0,
+            columns = 3,
+        )
+        assertEquals(12, targetIdx)
+        assertEquals(150, subPx)
+    }
+
+    @Test
+    fun galleryLanguageBadgeResolvesFromFieldTagsAndTitleFallback() {
+        val zh = com.igonso.eh.model.GallerySummary(gid = 1L, token = "a", title = "Sample", language = "chinese")
+        assertEquals("中" to true, com.igonso.app.ui.components.resolveGalleryLanguageBadge(zh, compact = false))
+        assertEquals("中" to true, com.igonso.app.ui.components.resolveGalleryLanguageBadge(zh, compact = true))
+
+        val fromTag = com.igonso.eh.model.GallerySummary(
+            gid = 2L,
+            token = "b",
+            title = "Sample",
+            tags = listOf(
+                com.igonso.eh.model.GalleryTag("language", "translated"),
+                com.igonso.eh.model.GalleryTag("language", "english"),
+            ),
+        )
+        assertEquals("英" to false, com.igonso.app.ui.components.resolveGalleryLanguageBadge(fromTag, compact = false))
+        assertEquals("英" to false, com.igonso.app.ui.components.resolveGalleryLanguageBadge(fromTag, compact = true))
+
+        val fromTitle = com.igonso.eh.model.GallerySummary(
+            gid = 3L,
+            token = "c",
+            title = "[Artist] Sample Title [中国翻訳]",
+        )
+        assertEquals("中" to true, com.igonso.app.ui.components.resolveGalleryLanguageBadge(fromTitle, compact = false))
+    }
 }

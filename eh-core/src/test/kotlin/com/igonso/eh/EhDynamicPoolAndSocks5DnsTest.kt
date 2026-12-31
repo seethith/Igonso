@@ -123,4 +123,14 @@ class EhDynamicPoolAndSocks5DnsTest {
             transport.close()
         }
     }
+
+    @Test
+    fun `eh-core cleartext guard allows only loopback and hath network hosts`() {
+        assertTrue(EhDualChannelTransport.isAllowedCleartextHost("localhost"))
+        assertTrue(EhDualChannelTransport.isAllowedCleartextHost("127.0.0.1"))
+        assertTrue(EhDualChannelTransport.isAllowedCleartextHost("abc.xyz.hath.network"))
+        assertFalse(EhDualChannelTransport.isAllowedCleartextHost("e-hentai.org"))
+        assertFalse(EhDualChannelTransport.isAllowedCleartextHost("exhentai.org"))
+        assertFalse(EhDualChannelTransport.isAllowedCleartextHost("192.168.1.10"))
+    }
 }

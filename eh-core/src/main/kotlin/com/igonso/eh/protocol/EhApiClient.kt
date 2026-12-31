@@ -4,11 +4,14 @@ import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.igonso.eh.model.ControlPlaneProbeResult
+import com.igonso.eh.model.EhAccountImageConfig
 import com.igonso.eh.model.EhAuthCookie
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.EhHathPolicy
+import com.igonso.eh.model.EhImageResampleSize
 import com.igonso.eh.model.EhSite
 import com.igonso.eh.model.FavoritesPage
+import com.igonso.eh.model.FavoritesSortOrder
 import com.igonso.eh.model.GalleryDetail
 import com.igonso.eh.model.GalleryListPage
 import com.igonso.eh.model.GallerySummary
@@ -70,6 +73,8 @@ class EhApiClient(
 
     private val showkeyCache = ConcurrentHashMap<Long, String>()
     private val showkeyBootstrapLocks = Array(32) { Mutex() }
+    private val gdataRateLimitMutex = Mutex()
+    private val lastGDataCallMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val detailCache = ConcurrentHashMap<String, CachedDetail>()
     val multiIpRacer = EhMultiIpRacer(transport)
 
@@ -100,6 +105,26 @@ class EhApiClient(
         EhHtmlParser.parseGalleryList(body)
     }
 
+    /** Fetches all 6 official non-gallery community leaderboards from `toplist.php` in 1 request. */
+    suspend fun fetchCommunityToplists(): com.igonso.eh.model.CommunityToplistOverview = withContext(Dispatchers.IO) {
+        val url = urlBuilder.toplistOverviewUrl()
+        val (body, contentType) = multiIpRacer.fetchControlHtmlRaced(url)
+        EhHtmlParser.checkBlockingErrors(body, contentType, isExHentai = false)
+        EhHtmlParser.parseCommunityToplists(body)
+    }
+
+    /** Fetches a specific non-gallery community leaderboard page directly (`toplist.php?tl=XX`). */
+    suspend fun fetchCommunityToplistBoard(
+        category: com.igonso.eh.model.CommunityToplistCategory,
+        period: com.igonso.eh.model.ToplistPeriod,
+    ): List<com.igonso.eh.model.CommunityToplistEntry> = withContext(Dispatchers.IO) {
+        val tl = EhHtmlParser.communityTlCode(category, period)
+        val url = "${urlBuilder.toplistOverviewUrl()}?tl=$tl"
+        val (body, contentType) = multiIpRacer.fetchControlHtmlRaced(url)
+        EhHtmlParser.checkBlockingErrors(body, contentType, isExHentai = false)
+        EhHtmlParser.parseSingleCommunityToplist(body, category)
+    }
+
     suspend fun fetchFavorites(favcat: Int? = null, nextCursor: String? = null): GalleryListPage =
         withContext(Dispatchers.IO) {
             val url = urlBuilder.favoritesUrl(favcat, "", nextCursor)
@@ -113,8 +138,9 @@ class EhApiClient(
         favcat: Int? = null,
         keyword: String = "",
         nextCursor: String? = null,
+        sortOrder: FavoritesSortOrder? = null,
     ): FavoritesPage = withContext(Dispatchers.IO) {
-        val url = urlBuilder.favoritesUrl(favcat, keyword, nextCursor)
+        val url = urlBuilder.favoritesUrl(favcat, keyword, nextCursor, sortOrder)
         val (body, contentType) = multiIpRacer.fetchControlHtmlRaced(url)
         EhHtmlParser.checkBlockingErrors(body, contentType, isExHentai = isExSite())
         EhHtmlParser.parseFavoritesPage(body)
@@ -158,6 +184,136 @@ class EhApiClient(
             throw EhException("登录态已失效，请重新登录后再操作云端收藏")
         }
         invalidateGalleryDetailCache(gid)
+    }
+
+    /** Batch-moves (`targetFavcat in 0..9`) or batch-deletes (`targetFavcat == null`) cloud favorites in one request. */
+    suspend fun batchUpdateFavorites(
+        gids: List<Long>,
+        targetFavcat: Int?,
+    ): Unit = withContext(Dispatchers.IO) {
+        val uniqueGids = gids.filter { it > 0L }.distinct()
+        if (uniqueGids.isEmpty()) return@withContext
+        val url = urlBuilder.favoritesUrl()
+        val formBuilder = FormBody.Builder()
+            .add("ddact", targetFavcat?.coerceIn(0, 9)?.let { "fav$it" } ?: "delete")
+            .add("apply", "Apply")
+        uniqueGids.forEach { gid ->
+            formBuilder.add("modifygids[]", gid.toString())
+        }
+        val req = Request.Builder()
+            .url(url)
+            .post(formBuilder.build())
+            .header("User-Agent", EhDualChannelTransport.DEFAULT_USER_AGENT)
+            .header("Referer", url)
+            .build()
+        val (body, ct) = awaitCall(transport.controlClient.newCall(req)).use { resp ->
+            if (!resp.isSuccessful) throw EhHttpException(resp.code)
+            resp.body.string() to resp.header("Content-Type")
+        }
+        EhHtmlParser.checkBlockingErrors(body, ct, isExHentai = isExSite())
+        if (body.contains("ipb_login_form", ignoreCase = true) ||
+            body.contains("This page requires you to log on", ignoreCase = true)
+        ) {
+            throw EhException("登录态已失效，请重新登录后再操作云端收藏")
+        }
+        uniqueGids.forEach(::invalidateGalleryDetailCache)
+    }
+
+    /** Fetches official E-Hentai `mytags` cloud watched/hidden tags page. */
+    suspend fun fetchMyTags(): com.igonso.eh.model.EhMyTagsPage = withContext(Dispatchers.IO) {
+        val (html, ct) = executeGet(urlBuilder.myTagsUrl())
+        EhHtmlParser.checkBlockingErrors(html, ct, isExHentai = isExSite())
+        if (html.contains("ipb_login_form", ignoreCase = true) ||
+            html.contains("This page requires you to log on", ignoreCase = true)
+        ) {
+            throw EhException("请先登录 E-Hentai 账号后再管理云端关注标签")
+        }
+        EhHtmlParser.parseMyTagsPage(html)
+    }
+
+    /** Adds a tag to E-Hentai `mytags` (watched and/or hidden) and returns the refreshed page. */
+    suspend fun addMyTag(
+        rawTag: String,
+        watched: Boolean,
+        hidden: Boolean,
+        weight: Int = 10,
+    ): com.igonso.eh.model.EhMyTagsPage = withContext(Dispatchers.IO) {
+        val normalized = rawTag.trim().removePrefix("-").replace("\"", "").removeSuffix("$").trim()
+        if (normalized.isBlank()) throw EhException("标签名不能为空")
+        val url = urlBuilder.myTagsUrl()
+        val formBuilder = FormBody.Builder()
+            .add("usertag_action", "add")
+            .add("tagname_new", normalized)
+            .add("tagcolor_new", "")
+            .add("tagweight_new", weight.coerceIn(-99, 99).toString())
+        if (watched) formBuilder.add("tagwatch_new", "on")
+        if (hidden) formBuilder.add("taghide_new", "on")
+        val req = Request.Builder()
+            .url(url)
+            .post(formBuilder.build())
+            .header("User-Agent", EhDualChannelTransport.DEFAULT_USER_AGENT)
+            .header("Referer", url)
+            .build()
+        val (body, ct) = awaitCall(transport.controlClient.newCall(req)).use { resp ->
+            if (!resp.isSuccessful) throw EhHttpException(resp.code)
+            resp.body.string() to resp.header("Content-Type")
+        }
+        EhHtmlParser.checkBlockingErrors(body, ct, isExHentai = isExSite())
+        if (body.contains("ipb_login_form", ignoreCase = true)) {
+            throw EhException("登录态已失效，请重新登录")
+        }
+        EhHtmlParser.parseMyTagsPage(body)
+    }
+
+    /** Updates an existing `mytags` entry via official `api.php` `setusertag`. */
+    suspend fun updateMyTag(
+        apiUid: Long,
+        apiKey: String,
+        tagId: Long,
+        watched: Boolean,
+        hidden: Boolean,
+        weight: Int = 10,
+    ): Unit = withContext(Dispatchers.IO) {
+        if (apiUid <= 0L || apiKey.isBlank() || tagId <= 0L) {
+            throw EhException("缺少 MyTags 接口鉴权参数，请刷新重试")
+        }
+        val payload = JsonObject().apply {
+            addProperty("method", "setusertag")
+            addProperty("apiuid", apiUid)
+            addProperty("apikey", apiKey)
+            addProperty("tagid", tagId)
+            addProperty("tagwatch", if (watched) 1 else 0)
+            addProperty("taghide", if (hidden) 1 else 0)
+            addProperty("tagcolor", "")
+            addProperty("tagweight", weight.coerceIn(-99, 99))
+        }
+        val (raw, ct) = executePostJson(urlBuilder.apiUrl(), payload.toString())
+        val json = parseApiJsonObject(raw, ct, "更新云端标签")
+        val err = json.get("error")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+        if (err.isNotBlank()) throw EhException("更新标签失败：$err")
+    }
+
+    /** Deletes one or more `mytags` entries by tagId and returns the refreshed page. */
+    suspend fun deleteMyTags(tagIds: List<Long>): com.igonso.eh.model.EhMyTagsPage = withContext(Dispatchers.IO) {
+        val ids = tagIds.filter { it > 0L }.distinct()
+        if (ids.isEmpty()) return@withContext fetchMyTags()
+        val url = urlBuilder.myTagsUrl()
+        val formBuilder = FormBody.Builder()
+            .add("usertag_action", "mass")
+            .add("usertag_target", "0")
+        ids.forEach { id -> formBuilder.add("modify_usertags[]", id.toString()) }
+        val req = Request.Builder()
+            .url(url)
+            .post(formBuilder.build())
+            .header("User-Agent", EhDualChannelTransport.DEFAULT_USER_AGENT)
+            .header("Referer", url)
+            .build()
+        val (body, ct) = awaitCall(transport.controlClient.newCall(req)).use { resp ->
+            if (!resp.isSuccessful) throw EhHttpException(resp.code)
+            resp.body.string() to resp.header("Content-Type")
+        }
+        EhHtmlParser.checkBlockingErrors(body, ct, isExHentai = isExSite())
+        EhHtmlParser.parseMyTagsPage(body)
     }
 
     /** Rates a gallery (0.5 .. 5.0 stars in 0.5 increments) via official `api.php` `rategallery`. */
@@ -337,8 +493,10 @@ class EhApiClient(
     ): ResolvedPageSource = withContext(Dispatchers.IO) {
         val exSite = isExSite()
         if (nlChain.isEmpty()) {
+            var attemptedShowpageKey: String? = null
             // Fast path: showkey already cached -> go straight to lightweight api.php `showpage` JSON
             showkeyCache[gid]?.takeIf { it.isNotBlank() }?.let { cachedKey ->
+                attemptedShowpageKey = cachedKey
                 try {
                     return@withContext callShowpageApi(gid, ptoken, pageIndex, cachedKey)
                 } catch (ce: CancellationException) {
@@ -349,53 +507,62 @@ class EhApiClient(
                     throw ban
                 } catch (quota: EhQuotaExceededException) {
                     throw quota
+                } catch (rate: EhRateLimitException) {
+                    throw rate
+                } catch (panda: EhSadPandaException) {
+                    throw panda
                 } catch (_: Exception) {
-                    // Fall through to HTML fallback below
+                    // Do NOT retry showpage a 2nd time with the exact same key; fall through to 1 HTML fetch.
                 }
             }
 
-            // Single-flight showkey bootstrap per gallery: prevents 6 concurrent pre-resolvers
-            // from ALL downloading full HTML pages simultaneously before page 1 returns showkey!
-            val lock = bootstrapLockFor(gid)
-            val bootstrapped = lock.withLock {
-                val nowCached = showkeyCache[gid]
-                if (!nowCached.isNullOrBlank()) {
-                    null // Another coroutine just populated showkey! Release lock & use showpage JSON!
-                } else {
-                    val htmlUrl = urlBuilder.singlePageUrl(gid, ptoken, pageIndex, emptyList())
-                    val (html, ct) = executeGet(htmlUrl)
-                    val resolved = EhHtmlParser.parseSinglePageHtml(
-                        html = html,
-                        gid = gid,
-                        ptoken = ptoken,
-                        pageIndex = pageIndex,
-                        contentType = ct,
-                        isExHentai = exSite,
-                    )
-                    resolved.showkey?.takeIf { it.isNotBlank() }?.let { showkeyCache[gid] = it }
-                    resolved
+            // Single-flight showkey bootstrap per gallery: only run if showkey is missing/expired.
+            if (showkeyCache[gid].isNullOrBlank()) {
+                val lock = bootstrapLockFor(gid)
+                val bootstrapped = lock.withLock {
+                    val nowCached = showkeyCache[gid]
+                    if (!nowCached.isNullOrBlank()) {
+                        null // Another coroutine just populated showkey! Release lock & use showpage JSON!
+                    } else {
+                        val htmlUrl = urlBuilder.singlePageUrl(gid, ptoken, pageIndex, emptyList())
+                        val (html, ct) = multiIpRacer.fetchControlHtmlRaced(htmlUrl)
+                        val resolved = EhHtmlParser.parseSinglePageHtml(
+                            html = html,
+                            gid = gid,
+                            ptoken = ptoken,
+                            pageIndex = pageIndex,
+                            contentType = ct,
+                            isExHentai = exSite,
+                        )
+                        resolved.showkey?.takeIf { it.isNotBlank() }?.let { showkeyCache[gid] = it }
+                        resolved
+                    }
                 }
-            }
-            if (bootstrapped != null) return@withContext bootstrapped
+                if (bootstrapped != null) return@withContext bootstrapped
 
-            // Now showkey is populated by the single-flight winner -> call lightweight showpage JSON!
-            showkeyCache[gid]?.takeIf { it.isNotBlank() }?.let { freshKey ->
-                try {
-                    return@withContext callShowpageApi(gid, ptoken, pageIndex, freshKey)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (ban: EhIpBannedException) {
-                    throw ban
-                } catch (quota: EhQuotaExceededException) {
-                    throw quota
-                } catch (_: Exception) {
-                    // Fall back to direct HTML fetch
+                // Now showkey is newly populated by the single-flight winner -> call lightweight showpage JSON once!
+                showkeyCache[gid]?.takeIf { it.isNotBlank() && it != attemptedShowpageKey }?.let { freshKey ->
+                    try {
+                        return@withContext callShowpageApi(gid, ptoken, pageIndex, freshKey)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (ban: EhIpBannedException) {
+                        throw ban
+                    } catch (quota: EhQuotaExceededException) {
+                        throw quota
+                    } catch (rate: EhRateLimitException) {
+                        throw rate
+                    } catch (panda: EhSadPandaException) {
+                        throw panda
+                    } catch (_: Exception) {
+                        // Fall back to direct HTML fetch
+                    }
                 }
             }
         }
 
         val htmlUrl = urlBuilder.singlePageUrl(gid, ptoken, pageIndex, nlChain)
-        val (html, ct) = executeGet(htmlUrl)
+        val (html, ct) = multiIpRacer.fetchControlHtmlRaced(htmlUrl)
         val resolved = EhHtmlParser.parseSinglePageHtml(
             html = html,
             gid = gid,
@@ -427,6 +594,9 @@ class EhApiClient(
         if (error.isNotBlank()) {
             if (error.contains("banned", ignoreCase = true)) {
                 throw EhIpBannedException(error)
+            }
+            if (error.contains("too fast", ignoreCase = true) || error.contains("rate", ignoreCase = true)) {
+                throw EhRateLimitException()
             }
             if (error.contains("showkey", ignoreCase = true) || error.contains("key", ignoreCase = true)) {
                 throw EhShowkeyExpiredException(error)
@@ -480,24 +650,40 @@ class EhApiClient(
         withContext(Dispatchers.IO) {
             if (entries.isEmpty()) return@withContext emptyList()
             val results = mutableListOf<GallerySummary>()
+            val apiUrl = urlBuilder.apiUrl()
+            val isLocalMock = apiUrl.contains("127.0.0.1") || apiUrl.contains("localhost")
             val chunks = entries.chunked(25)
-            chunks.forEachIndexed { idx, chunk ->
-                if (idx > 0) delay(350L)
-                val gidlist = JsonArray()
-                chunk.forEach { (gid, token) ->
-                    gidlist.add(JsonArray().apply {
-                        add(gid)
-                        add(token)
-                    })
+            chunks.forEach { chunk ->
+                val (raw, ct) = gdataRateLimitMutex.withLock {
+                    if (!isLocalMock) {
+                        val elapsed = System.currentTimeMillis() - lastGDataCallMs.get()
+                        val waitMs = GDATA_MIN_INTERVAL_MS - elapsed
+                        if (waitMs > 0L) delay(waitMs)
+                    }
+                    val gidlist = JsonArray()
+                    chunk.forEach { (gid, token) ->
+                        gidlist.add(JsonArray().apply {
+                            add(gid)
+                            add(token)
+                        })
+                    }
+                    val payload = JsonObject().apply {
+                        addProperty("method", "gdata")
+                        add("gidlist", gidlist)
+                        addProperty("namespace", 1)
+                    }
+                    val resp = executePostJson(apiUrl, payload.toString())
+                    lastGDataCallMs.set(System.currentTimeMillis())
+                    resp
                 }
-                val payload = JsonObject().apply {
-                    addProperty("method", "gdata")
-                    add("gidlist", gidlist)
-                    addProperty("namespace", 1)
-                }
-                val (raw, ct) = executePostJson(urlBuilder.apiUrl(), payload.toString())
                 val root = parseApiJsonObject(raw, ct, "gdata")
-                val gmetadata = root.get("gmetadata")?.takeIf { it.isJsonArray }?.asJsonArray ?: return@forEachIndexed
+                val apiError = root.get("error")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                if (apiError.isNotBlank()) {
+                    if (apiError.contains("banned", ignoreCase = true)) throw EhIpBannedException(apiError)
+                    if (apiError.contains("too fast", ignoreCase = true)) throw EhRateLimitException()
+                    throw EhException("gdata API 错误: $apiError")
+                }
+                val gmetadata = root.get("gmetadata")?.takeIf { it.isJsonArray }?.asJsonArray ?: return@forEach
                 for (el in gmetadata) {
                     if (!el.isJsonObject) continue
                     val obj = el.asJsonObject
@@ -665,9 +851,11 @@ class EhApiClient(
                     .header("User-Agent", EhDualChannelTransport.DEFAULT_USER_AGENT)
                     .build()
                 awaitCall(transport.controlClient.newCall(reqEx)).use { resp ->
+                    if (resp.code == 429 || resp.code >= 500) return@use -1
                     val ct = resp.header("Content-Type").orEmpty()
                     if (ct.startsWith("image/", ignoreCase = true)) return@use 0
                     val body = resp.body.string()
+                    if (body.contains("You are opening pages too fast", ignoreCase = true)) return@use -1
                     val looksLikeRealExPage = resp.isSuccessful &&
                         !body.contains("Sad Panda", ignoreCase = true) &&
                         !body.contains("ipb_login_form", ignoreCase = true) &&
@@ -945,17 +1133,242 @@ class EhApiClient(
         val settingsForm: org.jsoup.nodes.Element,
     )
 
+    private data class ParsedUconfigResample(
+        val size: EhImageResampleSize,
+        val fieldName: String,
+        val valueBySize: Map<EhImageResampleSize, String>,
+        val settingsForm: org.jsoup.nodes.Element,
+    )
+
+    /** Reads both official H@H delivery policy and Image Resample Size (`xr`) in a single `uconfig.php` GET. */
+    suspend fun fetchAccountImageConfig(): EhAccountImageConfig = withContext(Dispatchers.IO) {
+        if (!transport.cookieJar.authCookie.isLoggedIn) {
+            throw EhException("请先登录 E-Hentai 账号后再读取官方图片策略")
+        }
+        val (html, ct) = executeGet(urlBuilder.uconfigUrl())
+        EhHtmlParser.checkBlockingErrors(html, ct, isExHentai = isExSite())
+        val hath = parseUconfigHathPolicy(html).policy
+        val resample = runCatching { parseUconfigResampleSize(html).size }.getOrDefault(EhImageResampleSize.AUTO)
+        EhAccountImageConfig(hathPolicy = hath, resampleSize = resample)
+    }
+
     /**
      * Reads the logged-in user's official E-Hentai H@H delivery policy from `uconfig.php`
      * (Image Load Settings -> Load Images Through The H@H Network).
      */
-    suspend fun fetchAccountHathPolicy(): EhHathPolicy = withContext(Dispatchers.IO) {
+    suspend fun fetchAccountHathPolicy(): EhHathPolicy = fetchAccountImageConfig().hathPolicy
+
+    /**
+     * Updates the logged-in user's official E-Hentai Image Size (`xr`) resampling setting via `uconfig.php`,
+     * faithfully preserving every other form field and persisting `Set-Cookie: uconfig`.
+     */
+    suspend fun updateAccountResampleSize(size: EhImageResampleSize): EhImageResampleSize = withContext(Dispatchers.IO) {
         if (!transport.cookieJar.authCookie.isLoggedIn) {
-            throw EhException("请先登录 E-Hentai 账号后再读取官方 H@H 策略")
+            throw EhException("请先登录 E-Hentai 账号后再修改官方重采样分辨率")
         }
-        val (html, ct) = executeGet(urlBuilder.uconfigUrl())
+        val uconfigUrl = urlBuilder.uconfigUrl()
+        val (html, ct) = executeGet(uconfigUrl)
         EhHtmlParser.checkBlockingErrors(html, ct, isExHentai = isExSite())
-        parseUconfigHathPolicy(html).policy
+        val parsed = parseUconfigResampleSize(html)
+        val targetValue = parsed.valueBySize[size]
+            ?: throw EhException("E 站当前设置页未提供「${size.displayName}」选项 (field=${parsed.fieldName})")
+        val responseHtml = submitUconfigRadioChange(
+            uconfigUrl = uconfigUrl,
+            form = parsed.settingsForm,
+            fieldName = parsed.fieldName,
+            targetValue = targetValue,
+        )
+        clearShowkeyCache()
+        val verified = runCatching { parseUconfigResampleSize(responseHtml).size }
+            .getOrElse {
+                val (freshHtml, freshCt) = executeGet(uconfigUrl)
+                EhHtmlParser.checkBlockingErrors(freshHtml, freshCt, isExHentai = isExSite())
+                parseUconfigResampleSize(freshHtml).size
+            }
+        if (verified != size) {
+            throw EhException("提交后 E 站仍返回「${verified.displayName}」(field=${parsed.fieldName}, sent=$targetValue)")
+        }
+        verified
+    }
+
+    /**
+     * Atomically updates both H@H policy (`uh`) and Image Resample Size (`xr`) in a single
+     * `uconfig.php` GET + POST round-trip (halving control-plane requests!).
+     */
+    suspend fun updateAccountHathAndResampleSize(
+        policy: EhHathPolicy,
+        size: EhImageResampleSize,
+    ): EhAccountImageConfig = withContext(Dispatchers.IO) {
+        if (!transport.cookieJar.authCookie.isLoggedIn) {
+            throw EhException("请先登录 E-Hentai 账号后再修改官方画质与 H@H 策略")
+        }
+        val uconfigUrl = urlBuilder.uconfigUrl()
+        val (html, ct) = executeGet(uconfigUrl)
+        EhHtmlParser.checkBlockingErrors(html, ct, isExHentai = isExSite())
+        val parsedHath = parseUconfigHathPolicy(html)
+        val parsedSize = parseUconfigResampleSize(html)
+        val hathVal = parsedHath.valueByPolicy[policy]
+            ?: throw EhException("E 站当前设置页未提供「${policy.displayName}」选项")
+        val sizeVal = parsedSize.valueBySize[size]
+            ?: throw EhException("E 站当前设置页未提供「${size.displayName}」选项")
+        val responseHtml = submitUconfigRadioChanges(
+            uconfigUrl = uconfigUrl,
+            form = parsedHath.settingsForm,
+            overrides = mapOf(
+                parsedHath.fieldName to hathVal,
+                parsedSize.fieldName to sizeVal,
+            ),
+        )
+        clearShowkeyCache()
+        val verifiedHath = runCatching { parseUconfigHathPolicy(responseHtml).policy }.getOrDefault(policy)
+        val verifiedSize = runCatching { parseUconfigResampleSize(responseHtml).size }.getOrDefault(size)
+        EhAccountImageConfig(hathPolicy = verifiedHath, resampleSize = verifiedSize)
+    }
+
+    private suspend fun submitUconfigRadioChange(
+        uconfigUrl: String,
+        form: org.jsoup.nodes.Element,
+        fieldName: String,
+        targetValue: String,
+    ): String = submitUconfigRadioChanges(uconfigUrl, form, mapOf(fieldName to targetValue))
+
+    private suspend fun submitUconfigRadioChanges(
+        uconfigUrl: String,
+        form: org.jsoup.nodes.Element,
+        overrides: Map<String, String>,
+    ): String {
+        val formBuilder = FormBody.Builder()
+        val writtenTargets = HashSet<String>()
+        for (input in form.select("input")) {
+            if (input.hasAttr("disabled")) continue
+            val name = input.attr("name").trim()
+            if (name.isBlank()) continue
+            val type = input.attr("type").lowercase()
+            when (type) {
+                "radio" -> {
+                    val overrideVal = overrides[name]
+                    if (overrideVal != null) {
+                        if (writtenTargets.add(name)) {
+                            formBuilder.add(name, overrideVal)
+                        }
+                    } else if (input.hasAttr("checked")) {
+                        formBuilder.add(name, input.attr("value"))
+                    }
+                }
+                "checkbox" -> {
+                    if (input.hasAttr("checked")) {
+                        formBuilder.add(name, input.attr("value").ifBlank { "on" })
+                    }
+                }
+                "submit", "button", "reset", "file", "image" -> Unit
+                else -> formBuilder.add(name, input.attr("value"))
+            }
+        }
+        for (select in form.select("select")) {
+            if (select.hasAttr("disabled")) continue
+            val name = select.attr("name").trim()
+            if (name.isBlank()) continue
+            val selected = select.selectFirst("option[selected]") ?: select.selectFirst("option")
+            if (selected != null) {
+                formBuilder.add(name, selected.attr("value"))
+            }
+        }
+        for (textarea in form.select("textarea")) {
+            if (textarea.hasAttr("disabled")) continue
+            val name = textarea.attr("name").trim()
+            if (name.isBlank()) continue
+            formBuilder.add(name, textarea.text())
+        }
+        for ((name, value) in overrides) {
+            if (name !in writtenTargets) {
+                formBuilder.add(name, value)
+            }
+        }
+        val submitBtn = form.selectFirst("input[type=submit][name=apply], input[type=submit][value~=^(?i)apply], input[type=submit][name]")
+        val submitName = submitBtn?.attr("name")?.trim().orEmpty().ifBlank { "apply" }
+        val submitVal = submitBtn?.attr("value")?.trim().orEmpty().ifBlank { "Apply" }
+        formBuilder.add(submitName, submitVal)
+
+        val actionAttr = form.attr("action").trim()
+        val postUrl = when {
+            actionAttr.startsWith("http://") || actionAttr.startsWith("https://") -> actionAttr
+            actionAttr.startsWith("/") -> "${urlBuilder.baseUrl()}$actionAttr"
+            actionAttr.isNotBlank() -> "${urlBuilder.baseUrl()}/$actionAttr"
+            else -> uconfigUrl
+        }
+
+        val req = Request.Builder()
+            .url(postUrl)
+            .post(formBuilder.build())
+            .header("User-Agent", EhDualChannelTransport.DEFAULT_USER_AGENT)
+            .header("Referer", uconfigUrl)
+            .build()
+        return awaitCall(transport.controlClient.newCall(req)).use { resp ->
+            if (!resp.isSuccessful) throw EhHttpException(resp.code)
+            resp.body.string()
+        }
+    }
+
+    private fun parseUconfigResampleSize(html: String): ParsedUconfigResample {
+        val doc = Jsoup.parse(html)
+        if (doc.selectFirst("form[name=ipb_login_form], input[name=UserName]") != null) {
+            throw EhException("登录态已失效，E 站跳转到了登录页，请先重新登录账号")
+        }
+
+        fun labelForRadio(radio: org.jsoup.nodes.Element): String {
+            val id = radio.attr("id").trim()
+            val byFor: String? = if (id.isNotBlank()) {
+                doc.select("label[for]").firstOrNull { it.attr("for") == id }?.text()
+            } else null
+            val byParentLabel: String? = radio.parents().firstOrNull { it.tagName().equals("label", true) }?.text()
+            val nextEl: org.jsoup.nodes.Element? = radio.nextElementSibling()
+            val byNextSibling: String? = nextEl?.takeIf { it.tagName() == "label" || it.tagName() == "span" }?.text()
+            return (byFor ?: byParentLabel ?: byNextSibling ?: radio.parent()?.text()).orEmpty().trim().lowercase()
+        }
+
+        val groups = LinkedHashMap<String, MutableList<org.jsoup.nodes.Element>>()
+        for (radio in doc.select("input[type=radio][name]")) {
+            val name = radio.attr("name").trim()
+            if (name.isNotBlank()) {
+                groups.computeIfAbsent(name) { mutableListOf() }.add(radio)
+            }
+        }
+
+        val matchedEntry = groups.entries.firstOrNull { (name, _) -> name.equals("xr", ignoreCase = true) }
+            ?: groups.entries.firstOrNull { (_, list) ->
+                val combined = list.joinToString(" | ") { labelForRadio(it) }
+                combined.contains("1280") && combined.contains("780")
+            }
+            ?: throw EhException("未在 uconfig.php 中找到 Image Size 重采样设置项")
+
+        val (fieldName, radios) = matchedEntry
+        val form: org.jsoup.nodes.Element = radios.first().parents().firstOrNull { it.tagName().equals("form", true) }
+            ?: doc.selectFirst("form#uconfig, form[action*=uconfig], form")
+            ?: throw EhException("未能定位 uconfig.php 设置表单")
+
+        val valueBySize = LinkedHashMap<EhImageResampleSize, String>()
+        var checkedSize: EhImageResampleSize? = null
+        for (radio in radios) {
+            val value = radio.attr("value").trim()
+            val labelText = labelForRadio(radio)
+            val mapped = when {
+                value.equals("a", ignoreCase = true) || labelText.contains("auto") -> EhImageResampleSize.AUTO
+                value == "780" || labelText.contains("780") -> EhImageResampleSize.PX_780
+                value == "980" || labelText.contains("980") -> EhImageResampleSize.PX_980
+                value == "1280" || labelText.contains("1280") -> EhImageResampleSize.PX_1280
+                value == "1600" || labelText.contains("1600") -> EhImageResampleSize.PX_1600
+                value == "2400" || labelText.contains("2400") -> EhImageResampleSize.PX_2400
+                else -> null
+            } ?: continue
+            valueBySize[mapped] = value
+            if (radio.hasAttr("checked")) checkedSize = mapped
+        }
+        return ParsedUconfigResample(
+            size = checkedSize ?: EhImageResampleSize.AUTO,
+            fieldName = fieldName,
+            valueBySize = valueBySize,
+            settingsForm = form,
+        )
     }
 
     /**
@@ -1210,5 +1623,6 @@ class EhApiClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val DETAIL_CACHE_TTL_MS = 3L * 60L * 1_000L
         private const val MAX_ORIGIN_IMAGE_BYTES = 50L * 1024L * 1024L
+        private const val GDATA_MIN_INTERVAL_MS = 4_000L
     }
 }

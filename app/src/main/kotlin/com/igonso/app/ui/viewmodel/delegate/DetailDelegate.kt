@@ -71,12 +71,18 @@ internal class DetailDelegate(
             }
         }
         if (!forceRefresh && curState.detail?.gid == gid && curState.error.isBlank() && !curState.isLoading) {
+            detailJob?.cancel()
+            detailMoreJob?.cancel()
+            torrentsJob?.cancel()
             val savedPage = engine.settings.loadReadProgress(gid)
             _detail.update { it.copy(requestedGid = gid, savedProgressPage = savedPage) }
             return
         }
         if (!forceRefresh) {
             detailStateCache[gid]?.let { cached ->
+                detailJob?.cancel()
+                detailMoreJob?.cancel()
+                torrentsJob?.cancel()
                 val savedPage = engine.settings.loadReadProgress(gid)
                 cached.detail?.let { engine.readerPipeline.seedGalleryDetail(it) }
                 _detail.value = cached.copy(

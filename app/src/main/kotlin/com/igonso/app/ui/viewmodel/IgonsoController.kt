@@ -7,8 +7,10 @@ import com.igonso.app.data.DownloadGalleryTask
 import com.igonso.app.data.IgonsoEngine
 import com.igonso.app.data.IgonsoUiPrefs
 import com.igonso.app.data.PageBookmark
+import com.igonso.app.data.QuickSearchBookmark
 import com.igonso.app.data.ReadHistoryEntry
 import com.igonso.app.data.StorageUsageStats
+import com.igonso.app.data.WebDavConfig
 import com.igonso.app.ui.theme.IgonsoPalette
 import com.igonso.app.ui.viewmodel.delegate.BrowseSearchDelegate
 import com.igonso.app.ui.viewmodel.delegate.DetailDelegate
@@ -17,10 +19,14 @@ import com.igonso.app.ui.viewmodel.delegate.LibraryAccountDelegate
 import com.igonso.app.ui.viewmodel.delegate.ReaderDelegate
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.EhHathPolicy
+import com.igonso.eh.model.EhImageResampleSize
+import com.igonso.eh.model.EhMyTagEntry
 import com.igonso.eh.model.EhProxyType
 import com.igonso.eh.model.EhRoutingMode
 import com.igonso.eh.model.EhSite
+import com.igonso.eh.model.FavoritesSortOrder
 import com.igonso.eh.model.GalleryDetail
+import com.igonso.eh.model.GallerySummary
 import com.igonso.eh.model.SearchTab
 import com.igonso.eh.model.ToplistPeriod
 import com.igonso.eh.network.EhTraceEvent
@@ -121,6 +127,7 @@ class IgonsoController(val engine: IgonsoEngine) {
             onClearDetailCache = { detailDelegate.clearCache() },
             onOpenOnlineReader = { detail, page -> readerDelegate.openReader(detail, page) },
             onOpenOfflineReader = { task, page -> readerDelegate.openOfflineReader(task, page) },
+            onFiltersChanged = { browseDelegate.reapplyCurrentFilters() },
         )
 
         diagnosticsDelegate = DiagnosticsDelegate(
@@ -146,6 +153,9 @@ class IgonsoController(val engine: IgonsoEngine) {
         engine.onPrefetchedPageReady = { gid, pageIndex, media ->
             readerDelegate.onPrefetchedPageReady(gid, pageIndex, media)
         }
+        engine.onPageDimensionsResolved = { gid, pageIndex, width, height ->
+            readerDelegate.onPageDimensionsResolved(gid, pageIndex, width, height)
+        }
         engine.onQuotaOrBanTriggered = { msg ->
             scope.launch(Dispatchers.Main.immediate) {
                 _lab.update { it.copy(statusBanner = msg) }
@@ -162,16 +172,22 @@ class IgonsoController(val engine: IgonsoEngine) {
     val tagDbMessage: StateFlow<String> get() = libraryAccountDelegate.tagDbMessage
     val readHistory: StateFlow<List<ReadHistoryEntry>> get() = libraryAccountDelegate.readHistory
     val pageBookmarks: StateFlow<List<PageBookmark>> get() = libraryAccountDelegate.pageBookmarks
+    val quickSearchBookmarks: StateFlow<List<QuickSearchBookmark>> get() = libraryAccountDelegate.quickSearchBookmarks
     val storageUsage: StateFlow<StorageUsageStats?> get() = libraryAccountDelegate.storageUsage
     val isImportingCbz: StateFlow<Boolean> get() = libraryAccountDelegate.isImportingCbz
     val searchHistory: StateFlow<List<String>> get() = browseDelegate.searchHistory
     val favorites: StateFlow<FavoritesUiState> get() = libraryAccountDelegate.favorites
+    val watched: StateFlow<WatchedUiState> get() = libraryAccountDelegate.watched
+    val myTags: StateFlow<MyTagsUiState> get() = libraryAccountDelegate.myTags
+    val webDavConfig: StateFlow<WebDavConfig> get() = libraryAccountDelegate.webDavConfig
+    val webDavSyncing: StateFlow<Boolean> get() = libraryAccountDelegate.webDavSyncing
     val browse: StateFlow<BrowseUiState> get() = browseDelegate.browse
     val detail: StateFlow<DetailUiState> get() = detailDelegate.detail
     val reader: StateFlow<ReaderUiState> get() = readerDelegate.reader
 
     fun dispose() {
         engine.onPrefetchedPageReady = null
+        engine.onPageDimensionsResolved = null
         engine.onAuthCookieSynced = null
         engine.onQuotaOrBanTriggered = null
         readerDelegate.dispose()
@@ -186,6 +202,9 @@ class IgonsoController(val engine: IgonsoEngine) {
     fun selectToplistPeriod(period: ToplistPeriod) = browseDelegate.selectToplistPeriod(period)
     fun clearKeyword() = browseDelegate.clearKeyword()
     fun resetAllFilters() = browseDelegate.resetAllFilters()
+    fun applyDateJump(jump: String?, range: Int?) = browseDelegate.applyDateJump(jump, range)
+    fun clearDateJump() = browseDelegate.clearDateJump()
+    fun applyQuickSearchBookmark(bm: QuickSearchBookmark) = browseDelegate.applyQuickSearchBookmark(bm)
     fun applyQuickFilters(
         categories: Set<EhCategory>,
         minRating: Int,
@@ -214,6 +233,7 @@ class IgonsoController(val engine: IgonsoEngine) {
     ) = browseDelegate.searchByImageBytes(bytes, fileName, useSimilarity, coversOnly, showExpunged)
 
     fun clearSearchHistory() = browseDelegate.clearSearchHistory()
+    fun recordSearchHistory(query: String) = browseDelegate.recordSearchHistory(query)
     fun updateKeyword(text: String) = browseDelegate.updateKeyword(text)
     fun applyTagSuggestion(suggestion: EhTagSuggestion, exclude: Boolean = false) =
         browseDelegate.applyTagSuggestion(suggestion, exclude)
@@ -254,6 +274,38 @@ class IgonsoController(val engine: IgonsoEngine) {
     fun setReaderHudVisible(visible: Boolean) = readerDelegate.setReaderHudVisible(visible)
     fun toggleReaderHud() = readerDelegate.toggleReaderHud()
     fun jumpToReaderPage(pageIndex: Int) = readerDelegate.jumpToReaderPage(pageIndex)
+    fun dismissDirectOptimizationHint() = readerDelegate.dismissDirectOptimizationHint()
+    fun applyDirectOptimizationPreset(onResult: (Boolean, String) -> Unit) =
+        readerDelegate.applyDirectOptimizationPreset(
+            onPolicyApplied = { policy, size ->
+                _lab.update { it.copy(accountHathPolicy = policy, accountResampleSize = size) }
+            },
+            onResult = onResult,
+        )
+    fun refreshReaderPageTokens() = readerDelegate.refreshReaderPageTokens()
+    fun enqueueDownloadForCurrentReader(onResult: (Boolean, String) -> Unit = { _, _ -> }) {
+        val r = reader.value
+        if (r.gid <= 0L || r.token.isBlank()) {
+            onResult(false, "当前画廊无法离线下载")
+            return
+        }
+        val existingDetail = detail.value.detail?.takeIf { it.gid == r.gid }
+        if (existingDetail != null) {
+            enqueueDownload(existingDetail)
+            onResult(true, "已加入离线下载队列（${existingDetail.pages} 页）")
+            return
+        }
+        scope.launch {
+            runCatching { engine.apiClient.fetchGalleryDetail(r.gid, r.token, previewPage = 0) }
+                .onSuccess { d ->
+                    enqueueDownload(d)
+                    onResult(true, "已加入离线下载队列（${d.pages} 页）")
+                }
+                .onFailure { err ->
+                    onResult(false, "加入下载失败：${err.message ?: err::class.java.simpleName}")
+                }
+        }
+    }
     fun onReaderPageFocused(pageIndex: Int) = readerDelegate.onReaderPageFocused(pageIndex)
     fun ensureReaderPageLoaded(pageIndex: Int, forceNlReload: Boolean = false) =
         readerDelegate.ensureReaderPageLoaded(pageIndex, forceNlReload)
@@ -264,6 +316,8 @@ class IgonsoController(val engine: IgonsoEngine) {
     fun toggleReaderPageBookmark(pageIndex: Int): Boolean = readerDelegate.toggleReaderPageBookmark(pageIndex)
     fun searchByReaderPage(pageIndex: Int, onSearchStarted: () -> Unit, onError: (String) -> Unit) =
         readerDelegate.searchByReaderPage(pageIndex, onSearchStarted, onError)
+    fun prepareReaderPageReverseSearch(pageIndex: Int, onReady: (ByteArray, String) -> Unit, onError: (String) -> Unit) =
+        readerDelegate.prepareReaderPageReverseSearch(pageIndex, onReady, onError)
     fun saveCurrentPageToGallery(context: Context, onResult: (Boolean, String) -> Unit) =
         readerDelegate.saveCurrentPageToGallery(context, onResult)
     fun shareCurrentPage(
@@ -278,6 +332,35 @@ class IgonsoController(val engine: IgonsoEngine) {
         keyword: String = favorites.value.keyword,
         clearExisting: Boolean = false,
     ) = libraryAccountDelegate.refreshFavorites(slot, keyword, clearExisting)
+    fun setFavoritesSortOrder(sortOrder: FavoritesSortOrder) = libraryAccountDelegate.setFavoritesSortOrder(sortOrder)
+    fun refreshWatched(clearExisting: Boolean = false) = libraryAccountDelegate.refreshWatched(clearExisting)
+    fun loadMoreWatched() = libraryAccountDelegate.loadMoreWatched()
+    fun loadMyTags(forceRefresh: Boolean = false) = libraryAccountDelegate.loadMyTags(forceRefresh)
+    fun addCloudMyTag(rawTag: String, watched: Boolean, hidden: Boolean, onResult: (Boolean, String) -> Unit = { _, _ -> }) =
+        libraryAccountDelegate.addCloudMyTag(rawTag, watched, hidden, onResult)
+    fun toggleCloudMyTag(entry: EhMyTagEntry, watched: Boolean, hidden: Boolean, onResult: (Boolean, String) -> Unit = { _, _ -> }) =
+        libraryAccountDelegate.toggleCloudMyTag(entry, watched, hidden, onResult)
+    fun deleteCloudMyTag(tagId: Long, onResult: (Boolean, String) -> Unit = { _, _ -> }) =
+        libraryAccountDelegate.deleteCloudMyTag(tagId, onResult)
+    fun batchUpdateFavorites(gids: List<Long>, targetFavcat: Int?, onResult: (Boolean, String) -> Unit = { _, _ -> }) =
+        libraryAccountDelegate.batchUpdateFavorites(gids, targetFavcat, onResult)
+    fun batchEnqueueDownloads(galleries: List<GallerySummary>, onResult: (Boolean, String) -> Unit = { _, _ -> }) =
+        libraryAccountDelegate.batchEnqueueDownloads(galleries, onResult)
+    fun batchPauseDownloads(gids: Collection<Long>) = libraryAccountDelegate.batchPauseDownloads(gids)
+    fun batchResumeDownloads(gids: Collection<Long>) = libraryAccountDelegate.batchResumeDownloads(gids)
+    fun batchDeleteDownloads(gids: Collection<Long>) = libraryAccountDelegate.batchDeleteDownloads(gids)
+    fun saveWebDavConfig(config: WebDavConfig) = libraryAccountDelegate.saveWebDavConfig(config)
+    fun testWebDavConnection(config: WebDavConfig, onResult: (Boolean, String) -> Unit) =
+        libraryAccountDelegate.testWebDavConnection(config, onResult)
+    fun syncWebDavTwoWay(config: WebDavConfig = webDavConfig.value, onResult: (Boolean, String) -> Unit = { _, _ -> }) =
+        libraryAccountDelegate.syncWebDavTwoWay(config, onResult)
+    fun saveQuickSearchBookmark(bookmark: QuickSearchBookmark) = libraryAccountDelegate.saveQuickSearchBookmark(bookmark)
+    fun updateQuickSearchBookmark(bookmark: QuickSearchBookmark) = libraryAccountDelegate.updateQuickSearchBookmark(bookmark)
+    fun renameQuickSearchBookmark(id: String, newName: String) = libraryAccountDelegate.renameQuickSearchBookmark(id, newName)
+    fun pinQuickSearchBookmarkToTop(id: String) = libraryAccountDelegate.pinQuickSearchBookmarkToTop(id)
+    fun moveQuickSearchBookmark(id: String, delta: Int) = libraryAccountDelegate.moveQuickSearchBookmark(id, delta)
+    fun removeQuickSearchBookmark(id: String) = libraryAccountDelegate.removeQuickSearchBookmark(id)
+    fun clearQuickSearchBookmarks() = libraryAccountDelegate.clearQuickSearchBookmarks()
     fun loadMoreFavorites() = libraryAccountDelegate.loadMoreFavorites()
     fun enqueueDownload(detail: GalleryDetail) = libraryAccountDelegate.enqueueDownload(detail)
     fun pauseDownload(gid: Long) = libraryAccountDelegate.pauseDownload(gid)
@@ -314,6 +397,10 @@ class IgonsoController(val engine: IgonsoEngine) {
     fun updateUiPrefs(next: IgonsoUiPrefs) = libraryAccountDelegate.updateUiPrefs(next)
     fun addBlockedTag(rawTag: String) = libraryAccountDelegate.addBlockedTag(rawTag)
     fun removeBlockedTag(tag: String) = libraryAccountDelegate.removeBlockedTag(tag)
+    fun syncBlockedTagsToCloudMyTags(
+        onProgress: (String) -> Unit = {},
+        onResult: (Boolean, String) -> Unit,
+    ) = libraryAccountDelegate.syncBlockedTagsToCloudMyTags(onProgress, onResult)
     fun addCommentFilterKeyword(keyword: String) = libraryAccountDelegate.addCommentFilterKeyword(keyword)
     fun removeCommentFilterKeyword(keyword: String) = libraryAccountDelegate.removeCommentFilterKeyword(keyword)
     fun refreshTagDbCount() = libraryAccountDelegate.refreshTagDbCount()
@@ -325,6 +412,7 @@ class IgonsoController(val engine: IgonsoEngine) {
     fun updateRoutingMode(mode: EhRoutingMode) = libraryAccountDelegate.updateRoutingMode(mode)
     fun fetchAccountHathPolicy() = libraryAccountDelegate.fetchAccountHathPolicy()
     fun updateAccountHathPolicy(policy: EhHathPolicy) = libraryAccountDelegate.updateAccountHathPolicy(policy)
+    fun updateAccountResampleSize(size: EhImageResampleSize) = libraryAccountDelegate.updateAccountResampleSize(size)
     fun updateDirectOptions(useBuiltinHosts: Boolean, sniBypassEnabled: Boolean) =
         libraryAccountDelegate.updateDirectOptions(useBuiltinHosts, sniBypassEnabled)
     fun updateDoh(enabled: Boolean, serverId: String) = libraryAccountDelegate.updateDoh(enabled, serverId)
@@ -358,6 +446,7 @@ class IgonsoController(val engine: IgonsoEngine) {
     fun buildCopyableDiagnosticReport(filesDir: File? = null): String =
         diagnosticsDelegate.buildCopyableDiagnosticReport(filesDir)
     fun clearDiagnosticLogs() = diagnosticsDelegate.clearDiagnosticLogs()
+    fun resetHathNodeHealth() = diagnosticsDelegate.resetHathNodeHealth()
     fun clearAllCaches(onDone: (() -> Unit)? = null) = diagnosticsDelegate.clearAllCaches(onDone)
     fun refreshLabTelemetry() = diagnosticsDelegate.refreshLabTelemetry()
 }

@@ -49,13 +49,15 @@ class IgonsoDownloadService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+ (API 35+, targetSdk=37) enforces a 6-hour/24h dataSync FGS limit.
-        // Gracefully pause active downloads and stop within seconds to avoid ForegroundServiceDidNotStopInTimeException!
+        // Cancel observer BEFORE stopping so no delayed notification re-posts a ghost ongoing badge!
+        observerJob?.cancel()
+        observerJob = null
+        serviceRunning.set(false)
         runCatching {
             val engine = (application as IgonsoApplication).engine
             engine.downloadManager.pauseAllWithReason("后台保活已达系统 6 小时上限，已自动暂停，回到 App 可一键续传")
         }
         postTimeoutNotice()
-        serviceRunning.set(false)
         stopForegroundCompat()
         stopSelf()
     }
@@ -64,8 +66,10 @@ class IgonsoDownloadService : Service() {
         serviceRunning.set(true)
         val engine = (application as IgonsoApplication).engine
         if (intent?.action == ACTION_PAUSE_ALL) {
-            engine.downloadManager.pauseAll()
+            observerJob?.cancel()
+            observerJob = null
             serviceRunning.set(false)
+            engine.downloadManager.pauseAll()
             stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
@@ -111,6 +115,7 @@ class IgonsoDownloadService : Service() {
                     if (elapsed < 450L) {
                         delay(450L - elapsed)
                     }
+                    if (!serviceRunning.get()) return@collectLatest
                     lastUpdateMs = System.currentTimeMillis()
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(NOTIF_ID_PROGRESS, buildProgressNotification(active))

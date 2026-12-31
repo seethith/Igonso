@@ -13,6 +13,7 @@ import com.igonso.app.data.store.GalleryReadProgressDto
 import com.igonso.app.data.store.GalleryReaderModeDto
 import com.igonso.app.data.store.GallerySummaryDto
 import com.igonso.app.data.store.PageBookmarkDto
+import com.igonso.app.data.store.QuickSearchBookmarkDto
 import com.igonso.app.data.store.ReadHistoryEntryDto
 import com.igonso.app.data.store.StoreEnvelope
 import com.igonso.eh.model.EhAuthCookie
@@ -43,6 +44,46 @@ data class PageBookmark(
     val note: String = "",
     val createdAtMs: Long = System.currentTimeMillis(),
 )
+
+/** EhViewer-style Quick Search / Saved View bookmark (remembers filter combo + optional list cursor / date jump). */
+data class QuickSearchBookmark(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val name: String,
+    val tabName: String = SearchTab.FRONT.name,
+    val toplistPeriodName: String = "YESTERDAY",
+    val keyword: String = "",
+    val categoryNames: List<String> = emptyList(),
+    val minRating: Int = 0,
+    val minPages: Int = 0,
+    val maxPages: Int = 0,
+    val showExpunged: Boolean = false,
+    val onlyChinese: Boolean = false,
+    val hideAi: Boolean = false,
+    val nextCursor: String? = null,
+    val jump: String? = null,
+    val range: Int? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+) {
+    fun categories(): Set<EhCategory> =
+        categoryNames.mapNotNull { runCatching { EhCategory.valueOf(it) }.getOrNull() }.toSet()
+
+    fun summarySubtitle(): String = buildList {
+        val tab = runCatching { SearchTab.valueOf(tabName) }.getOrDefault(SearchTab.FRONT)
+        add(tab.label)
+        if (keyword.isNotBlank()) add(keyword.take(24))
+        val cats = categories()
+        if (cats.isNotEmpty()) {
+            add(cats.take(2).joinToString("/") { it.zhLabel } + if (cats.size > 2) "+${cats.size - 2}" else "")
+        }
+        if (onlyChinese) add("仅中文")
+        if (hideAi) add("无AI")
+        if (minRating in 2..5) add("≥${minRating}★")
+        if (minPages > 0 || maxPages > 0) add("${if (minPages > 0) minPages else 0}-${if (maxPages > 0) maxPages else "∞"}P")
+        if (!jump.isNullOrBlank()) add("跳转:$jump")
+        if (range != null) add("位置:$range%")
+        if (!nextCursor.isNullOrBlank()) add("含续刷位置")
+    }.joinToString(" · ")
+}
 
 data class BrowseSnapshotCache(
     val siteName: String,
@@ -77,6 +118,11 @@ data class ReadHistoryEntry(
 
 data class IgonsoUiPrefs(
     val gridColumns: Int = 2,
+    val gridColumnsHome: Int = 0, // 0 = 自适应, 1..6 = 固定列数
+    val gridColumnsFavorites: Int = 0,
+    val gridColumnsSearch: Int = 0,
+    val gridColumnsHistory: Int = 0,
+    val gridColumnsDetailPreview: Int = 0,
     val onlyChinese: Boolean = false,
     val hideAi: Boolean = false,
     val blockedTags: List<String> = emptyList(),
@@ -92,9 +138,21 @@ data class IgonsoUiPrefs(
     val doublePageCoverOffset: Boolean = true,
     val autoCropMargins: Boolean = false,
     val readerBrightness: Float = -1f, // -1f = follow system, 0.02f..1.0f = manual
-    val readerBgMode: String = "BLACK", // BLACK | DARK_GRAY | SEPIA_DARK
+    val readerBgMode: String = "BLACK", // BLACK | DARK_GRAY | WHITE | SEPIA_DARK
     val autoScrollSpeed: Int = 4, // 1..10
     val showReaderTelemetry: Boolean = false, // Geek H@H node/latency subtitle in Reader HUD
+    // Hitonsee 1:1 Reader Settings parity:
+    val readerCustomBrightnessEnabled: Boolean = false,
+    val readerBrightnessLevel: Int = 50, // -75..100 (negative = night dim overlay, 0 = min, 1..100 = brightness %)
+    val readerShowPageGap: Boolean = false,
+    val readerWidthPercent: Int = 100, // 70..100 (Webtoon width %)
+    val readerPrefetchCount: Int = 3, // 0..6
+    val readerSplitWidePages: Boolean = false, // Auto-split wide 2-page scans into 2 half-pages
+    val volumeKeyInvert: Boolean = false, // Invert volume up/down page turn direction
+    val hideBottomNavBar: Boolean = false, // Hide bottom nav bar & use horizontal swipe between main tabs
+    val tabletSplitLayout: Boolean = true, // 2-pane adaptive Detail layout on wide/tablet screens (>=600dp)
+    val customDownloadTreeUri: String = "", // Persisted SAF tree URI for offline archive sync/restore
+    val webDavAutoSyncOnStart: Boolean = false,
 )
 
 object CustomHostsParser {
@@ -203,6 +261,10 @@ class IgonsoSettingsStore(context: Context) {
         File(storeDir, "page_bookmarks.json"),
         StoreEnvelope.serializer(ListSerializer(PageBookmarkDto.serializer())),
     )
+    private val quickSearchBookmarksStore = AtomicJsonFileStore(
+        File(storeDir, "quick_search_bookmarks.json"),
+        StoreEnvelope.serializer(ListSerializer(QuickSearchBookmarkDto.serializer())),
+    )
     private val blockedTagsStore = AtomicJsonFileStore(
         File(storeDir, "blocked_tags.json"),
         StoreEnvelope.serializer(ListSerializer(String.serializer())),
@@ -217,6 +279,7 @@ class IgonsoSettingsStore(context: Context) {
     )
     private val legacyBrowseSnapshotFile = File(appContext.cacheDir, "browse_snapshot_v1.json")
     private val encryptedCookieStore = EncryptedCookieStore(File(storeDir, "auth_cookie.enc.json"))
+    private val encryptedWebDavStore = EncryptedWebDavConfigStore(File(storeDir, "webdav_config.enc.json"))
 
     // In-memory caches + serialized background disk persistence (zero Main-thread I/O on page swipe!)
     private val historyLock = Any()
@@ -226,6 +289,7 @@ class IgonsoSettingsStore(context: Context) {
     private var cachedBlockedTags: List<String>? = null
     private var cachedSearchHistory: List<String>? = null
     private var cachedPageBookmarks: List<PageBookmark>? = null
+    private var cachedQuickSearchBookmarks: List<QuickSearchBookmark>? = null
     private var dirtyReadHistory = false
     private var dirtyReadProgress = false
     private var dirtyPageBookmarks = false
@@ -373,8 +437,15 @@ class IgonsoSettingsStore(context: Context) {
         } else {
             EhCommentFilter.DEFAULT_KEYWORDS
         }
+        val legacyCols = prefs.getInt(KEY_GRID_COLUMNS, 2).coerceIn(2, 3)
+        val migratedGalleryDefault = if (prefs.contains(KEY_GRID_COLUMNS) && legacyCols == 3) 3 else 0
         return IgonsoUiPrefs(
-            gridColumns = prefs.getInt(KEY_GRID_COLUMNS, 2).coerceIn(2, 3),
+            gridColumns = legacyCols,
+            gridColumnsHome = prefs.getInt(KEY_GRID_COLUMNS_HOME, migratedGalleryDefault).coerceIn(0, 6),
+            gridColumnsFavorites = prefs.getInt(KEY_GRID_COLUMNS_FAVORITES, migratedGalleryDefault).coerceIn(0, 6),
+            gridColumnsSearch = prefs.getInt(KEY_GRID_COLUMNS_SEARCH, migratedGalleryDefault).coerceIn(0, 6),
+            gridColumnsHistory = prefs.getInt(KEY_GRID_COLUMNS_HISTORY, migratedGalleryDefault).coerceIn(0, 6),
+            gridColumnsDetailPreview = prefs.getInt(KEY_GRID_COLUMNS_DETAIL_PREVIEW, 0).coerceIn(0, 6),
             onlyChinese = prefs.getBoolean(KEY_ONLY_CHINESE, false),
             hideAi = prefs.getBoolean(KEY_HIDE_AI, false),
             blockedTags = blocked,
@@ -393,6 +464,30 @@ class IgonsoSettingsStore(context: Context) {
             readerBgMode = sanitizeReaderBgMode(prefs.getString(KEY_READER_BG_MODE, "BLACK")),
             autoScrollSpeed = prefs.getInt(KEY_AUTO_SCROLL_SPEED, 4).coerceIn(1, 10),
             showReaderTelemetry = prefs.getBoolean(KEY_SHOW_READER_TELEMETRY, false),
+            readerCustomBrightnessEnabled = prefs.getBoolean(
+                KEY_READER_CUSTOM_BRIGHTNESS_ENABLED,
+                prefs.getFloat(KEY_READER_BRIGHTNESS, -1f) >= 0f || prefs.getFloat(KEY_OLED_DIM_ALPHA, 0f) > 0.01f,
+            ),
+            readerBrightnessLevel = if (prefs.contains(KEY_READER_BRIGHTNESS_LEVEL)) {
+                prefs.getInt(KEY_READER_BRIGHTNESS_LEVEL, 50).coerceIn(-75, 100)
+            } else {
+                val legacyDim = prefs.getFloat(KEY_OLED_DIM_ALPHA, 0f)
+                val legacyBri = prefs.getFloat(KEY_READER_BRIGHTNESS, -1f)
+                when {
+                    legacyDim > 0.01f -> -(legacyDim * 100f).toInt().coerceIn(1, 75)
+                    legacyBri >= 0f -> (legacyBri * 100f).toInt().coerceIn(0, 100)
+                    else -> 50
+                }
+            },
+            readerShowPageGap = prefs.getBoolean(KEY_READER_SHOW_PAGE_GAP, false),
+            readerWidthPercent = prefs.getInt(KEY_READER_WIDTH_PERCENT, 100).coerceIn(70, 100),
+            readerPrefetchCount = prefs.getInt(KEY_READER_PREFETCH_COUNT, 3).coerceIn(0, 6),
+            readerSplitWidePages = prefs.getBoolean(KEY_READER_SPLIT_WIDE_PAGES, false),
+            volumeKeyInvert = prefs.getBoolean(KEY_VOLUME_KEY_INVERT, false),
+            hideBottomNavBar = prefs.getBoolean(KEY_HIDE_BOTTOM_NAV_BAR, false),
+            tabletSplitLayout = prefs.getBoolean(KEY_TABLET_SPLIT_LAYOUT, true),
+            customDownloadTreeUri = prefs.getString(KEY_CUSTOM_DOWNLOAD_TREE_URI, "").orEmpty(),
+            webDavAutoSyncOnStart = prefs.getBoolean(KEY_WEBDAV_AUTO_SYNC, false),
         )
     }
 
@@ -431,6 +526,11 @@ class IgonsoSettingsStore(context: Context) {
 
     private fun SharedPreferences.Editor.applyUiPrefs(ui: IgonsoUiPrefs): SharedPreferences.Editor =
         putInt(KEY_GRID_COLUMNS, ui.gridColumns.coerceIn(2, 3))
+            .putInt(KEY_GRID_COLUMNS_HOME, ui.gridColumnsHome.coerceIn(0, 6))
+            .putInt(KEY_GRID_COLUMNS_FAVORITES, ui.gridColumnsFavorites.coerceIn(0, 6))
+            .putInt(KEY_GRID_COLUMNS_SEARCH, ui.gridColumnsSearch.coerceIn(0, 6))
+            .putInt(KEY_GRID_COLUMNS_HISTORY, ui.gridColumnsHistory.coerceIn(0, 6))
+            .putInt(KEY_GRID_COLUMNS_DETAIL_PREVIEW, ui.gridColumnsDetailPreview.coerceIn(0, 6))
             .putBoolean(KEY_ONLY_CHINESE, ui.onlyChinese)
             .putBoolean(KEY_HIDE_AI, ui.hideAi)
             .putString(KEY_COMMENT_FILTER, EhCommentFilter.normalizeKeywords(ui.commentFilterKeywords.map(::stripNewlines)).joinToString("\n"))
@@ -448,11 +548,75 @@ class IgonsoSettingsStore(context: Context) {
             .putString(KEY_READER_BG_MODE, sanitizeReaderBgMode(ui.readerBgMode))
             .putInt(KEY_AUTO_SCROLL_SPEED, ui.autoScrollSpeed.coerceIn(1, 10))
             .putBoolean(KEY_SHOW_READER_TELEMETRY, ui.showReaderTelemetry)
+            .putBoolean(KEY_READER_CUSTOM_BRIGHTNESS_ENABLED, ui.readerCustomBrightnessEnabled)
+            .putInt(KEY_READER_BRIGHTNESS_LEVEL, ui.readerBrightnessLevel.coerceIn(-75, 100))
+            .putBoolean(KEY_READER_SHOW_PAGE_GAP, ui.readerShowPageGap)
+            .putInt(KEY_READER_WIDTH_PERCENT, ui.readerWidthPercent.coerceIn(70, 100))
+            .putInt(KEY_READER_PREFETCH_COUNT, ui.readerPrefetchCount.coerceIn(0, 6))
+            .putBoolean(KEY_READER_SPLIT_WIDE_PAGES, ui.readerSplitWidePages)
+            .putBoolean(KEY_VOLUME_KEY_INVERT, ui.volumeKeyInvert)
+            .putBoolean(KEY_HIDE_BOTTOM_NAV_BAR, ui.hideBottomNavBar)
+            .putBoolean(KEY_TABLET_SPLIT_LAYOUT, ui.tabletSplitLayout)
+            .putString(KEY_CUSTOM_DOWNLOAD_TREE_URI, ui.customDownloadTreeUri)
+            .putBoolean(KEY_WEBDAV_AUTO_SYNC, ui.webDavAutoSyncOnStart)
 
     fun loadTagDbUpdatedAtMs(): Long = prefs.getLong(KEY_TAG_DB_UPDATED_AT, 0L)
 
     fun saveTagDbUpdatedAtMs(ts: Long) {
         prefs.edit().putLong(KEY_TAG_DB_UPDATED_AT, ts).apply()
+    }
+
+    // ---- WebDAV Encrypted Config & Credential-Free Sync Snapshots ----
+
+    fun loadWebDavConfig(): WebDavConfig = encryptedWebDavStore.load()
+
+    fun saveWebDavConfig(config: WebDavConfig): Boolean = encryptedWebDavStore.save(config)
+
+    fun buildWebDavSyncSnapshot(): WebDavSyncSnapshot {
+        val ui = loadUiPrefs()
+        return WebDavSyncSnapshot(
+            schemaVersion = 1,
+            updatedAtMs = System.currentTimeMillis(),
+            readProgress = loadAllReadProgressMap().toMap(),
+            readHistory = loadReadHistory().map(ReadHistoryEntryDto::fromDomain),
+            quickSearchBookmarks = loadQuickSearchBookmarks().map(QuickSearchBookmarkDto::fromDomain),
+            pageBookmarks = loadPageBookmarks().map(PageBookmarkDto::fromDomain),
+            blockedTags = ui.blockedTags,
+            commentFilterKeywords = ui.commentFilterKeywords,
+        )
+    }
+
+    fun applyMergedWebDavSnapshot(merged: WebDavSyncSnapshot) {
+        val nextHistory = merged.readHistory.mapNotNull { it.toDomain() }.distinctBy { it.gid }.take(MAX_READ_HISTORY)
+        val nextProgress = LinkedHashMap(trimProgressMap(merged.readProgress))
+        val nextQuick = merged.quickSearchBookmarks.mapNotNull { it.toDomain() }.distinctBy { it.id }.take(MAX_QUICK_SEARCH_BOOKMARKS)
+        val nextPages = merged.pageBookmarks.mapNotNull { it.toDomain() }.distinctBy { it.gid to it.pageIndex }.take(MAX_PAGE_BOOKMARKS)
+        val nextBlocked = merged.blockedTags.map(::stripNewlines).filter { it.isNotEmpty() }.distinct()
+        val nextComments = EhCommentFilter.normalizeKeywords(merged.commentFilterKeywords.map(::stripNewlines))
+
+        synchronized(historyLock) {
+            pendingReadHistoryFlush?.cancel(false)
+            pendingReadHistoryFlush = null
+            cachedReadHistory = nextHistory
+            cachedReadProgress = nextProgress
+            cachedQuickSearchBookmarks = nextQuick
+            cachedPageBookmarks = nextPages
+            cachedBlockedTags = nextBlocked
+            dirtyReadHistory = false
+            dirtyReadProgress = false
+            dirtyPageBookmarks = false
+        }
+
+        val progressSnapshotForDisk = LinkedHashMap(nextProgress)
+        ioScheduler.submit {
+            val now = System.currentTimeMillis()
+            readHistoryStore.write(StoreEnvelope(1, now, nextHistory.map(ReadHistoryEntryDto::fromDomain)))
+            readProgressStore.write(StoreEnvelope(1, now, progressSnapshotForDisk))
+            quickSearchBookmarksStore.write(StoreEnvelope(1, now, nextQuick.map(QuickSearchBookmarkDto::fromDomain)))
+            pageBookmarksStore.write(StoreEnvelope(1, now, nextPages.map(PageBookmarkDto::fromDomain)))
+            blockedTagsStore.write(StoreEnvelope(1, now, nextBlocked))
+            prefs.edit().putString(KEY_COMMENT_FILTER, nextComments.joinToString("\n")).commit()
+        }.get()
     }
 
     /** Exports full settings, filters, palette, search & reading history as portable JSON (optionally sanitized). */
@@ -468,6 +632,7 @@ class IgonsoSettingsStore(context: Context) {
         root.add("readProgress", gson.toJsonTree(loadAllReadProgressMap().mapKeys { it.key.toString() }))
         root.add("galleryReaderModes", gson.toJsonTree(loadAllGalleryReaderModesMap().mapKeys { it.key.toString() }))
         root.add("pageBookmarks", gson.toJsonTree(loadPageBookmarks()))
+        root.add("quickSearchBookmarks", gson.toJsonTree(loadQuickSearchBookmarks()))
         if (includeAuthCookies) {
             root.add("authCookie", gson.toJsonTree(loadAuthCookie()))
         }
@@ -579,6 +744,14 @@ class IgonsoSettingsStore(context: Context) {
             newBookmarks = parsed
         }
 
+        var newQuickSearchBookmarks: List<QuickSearchBookmark>? = null
+        root.get("quickSearchBookmarks")?.takeIf { it.isJsonArray }?.let { el ->
+            val parsed = el.asJsonArray.mapNotNull { item ->
+                if (item.isJsonObject) parseQuickSearchBookmarkSafe(item.asJsonObject) else null
+            }.distinctBy { it.id }.take(MAX_QUICK_SEARCH_BOOKMARKS)
+            newQuickSearchBookmarks = parsed
+        }
+
         var restoredCookie: EhAuthCookie? = null
         root.optObject("authCookie")?.let { obj ->
             val cookie = EhAuthCookie(
@@ -603,6 +776,7 @@ class IgonsoSettingsStore(context: Context) {
             newReadProgress?.let { cachedReadProgress = trimProgressMap(it) }
             newGalleryModes?.let { cachedGalleryReaderModes = trimReaderModesMap(it) }
             newBookmarks?.let { cachedPageBookmarks = it }
+            newQuickSearchBookmarks?.let { cachedQuickSearchBookmarks = it }
         }
 
         ioScheduler.submit {
@@ -616,6 +790,9 @@ class IgonsoSettingsStore(context: Context) {
             }
             newGalleryModes?.let { map ->
                 galleryReaderModesStore.write(StoreEnvelope(1, now, trimReaderModesMap(map)))
+            }
+            newQuickSearchBookmarks?.let { list ->
+                quickSearchBookmarksStore.write(StoreEnvelope(1, now, list.map(QuickSearchBookmarkDto::fromDomain)))
             }
             newBookmarks?.let { list ->
                 pageBookmarksStore.write(StoreEnvelope(1, now, list.map(PageBookmarkDto::fromDomain)))
@@ -922,6 +1099,142 @@ class IgonsoSettingsStore(context: Context) {
         }
     }
 
+    // ---- Quick Search / Saved View Bookmarks (EhViewer-style Bookmark Bar) ----
+
+    fun loadQuickSearchBookmarks(): List<QuickSearchBookmark> = synchronized(historyLock) {
+        cachedQuickSearchBookmarks ?: run {
+            val loaded = quickSearchBookmarksStore.readOrNull()?.data
+                ?.mapNotNull { it.toDomain() }
+                ?.distinctBy { it.id }
+                ?.take(MAX_QUICK_SEARCH_BOOKMARKS)
+                .orEmpty()
+            cachedQuickSearchBookmarks = loaded
+            loaded
+        }
+    }
+
+    fun addQuickSearchBookmark(bookmark: QuickSearchBookmark): List<QuickSearchBookmark> {
+        val clean = bookmark.copy(
+            id = bookmark.id.ifBlank { java.util.UUID.randomUUID().toString() },
+            name = bookmark.name.trim().take(64).ifBlank { "未命名书签" },
+            createdAtMs = System.currentTimeMillis(),
+        )
+        val updated = synchronized(historyLock) {
+            val base = loadQuickSearchBookmarks().filterNot { it.id == clean.id }
+            (listOf(clean) + base).take(MAX_QUICK_SEARCH_BOOKMARKS).also {
+                cachedQuickSearchBookmarks = it
+            }
+        }
+        ioScheduler.execute {
+            val latest = synchronized(historyLock) { cachedQuickSearchBookmarks ?: updated }
+            quickSearchBookmarksStore.write(
+                StoreEnvelope(1, System.currentTimeMillis(), latest.map(QuickSearchBookmarkDto::fromDomain))
+            )
+        }
+        return updated
+    }
+
+    fun renameQuickSearchBookmark(id: String, newName: String): List<QuickSearchBookmark> {
+        val trimmed = newName.trim().take(64)
+        if (trimmed.isEmpty()) return loadQuickSearchBookmarks()
+        val updated = synchronized(historyLock) {
+            loadQuickSearchBookmarks().map { if (it.id == id) it.copy(name = trimmed) else it }.also {
+                cachedQuickSearchBookmarks = it
+            }
+        }
+        ioScheduler.execute {
+            val latest = synchronized(historyLock) { cachedQuickSearchBookmarks ?: updated }
+            quickSearchBookmarksStore.write(
+                StoreEnvelope(1, System.currentTimeMillis(), latest.map(QuickSearchBookmarkDto::fromDomain))
+            )
+        }
+        return updated
+    }
+
+    fun updateQuickSearchBookmark(bookmark: QuickSearchBookmark): List<QuickSearchBookmark> {
+        val clean = bookmark.copy(
+            name = bookmark.name.trim().take(64).ifBlank { "未命名书签" },
+        )
+        val updated = synchronized(historyLock) {
+            val base = loadQuickSearchBookmarks()
+            val exists = base.any { it.id == clean.id }
+            val next = if (exists) {
+                base.map { if (it.id == clean.id) clean else it }
+            } else {
+                (listOf(clean) + base).take(MAX_QUICK_SEARCH_BOOKMARKS)
+            }
+            next.also { cachedQuickSearchBookmarks = it }
+        }
+        ioScheduler.execute {
+            val latest = synchronized(historyLock) { cachedQuickSearchBookmarks ?: updated }
+            quickSearchBookmarksStore.write(
+                StoreEnvelope(1, System.currentTimeMillis(), latest.map(QuickSearchBookmarkDto::fromDomain))
+            )
+        }
+        return updated
+    }
+
+    fun pinQuickSearchBookmarkToTop(id: String): List<QuickSearchBookmark> {
+        val updated = synchronized(historyLock) {
+            val base = loadQuickSearchBookmarks()
+            val target = base.firstOrNull { it.id == id } ?: return@synchronized base
+            (listOf(target) + base.filterNot { it.id == id }).also {
+                cachedQuickSearchBookmarks = it
+            }
+        }
+        ioScheduler.execute {
+            val latest = synchronized(historyLock) { cachedQuickSearchBookmarks ?: updated }
+            quickSearchBookmarksStore.write(
+                StoreEnvelope(1, System.currentTimeMillis(), latest.map(QuickSearchBookmarkDto::fromDomain))
+            )
+        }
+        return updated
+    }
+
+    fun moveQuickSearchBookmark(id: String, delta: Int): List<QuickSearchBookmark> {
+        val updated = synchronized(historyLock) {
+            val base = loadQuickSearchBookmarks().toMutableList()
+            val idx = base.indexOfFirst { it.id == id }
+            if (idx < 0) return@synchronized base
+            val targetIdx = (idx + delta).coerceIn(0, base.lastIndex)
+            if (targetIdx == idx) return@synchronized base
+            val item = base.removeAt(idx)
+            base.add(targetIdx, item)
+            base.toList().also { cachedQuickSearchBookmarks = it }
+        }
+        ioScheduler.execute {
+            val latest = synchronized(historyLock) { cachedQuickSearchBookmarks ?: updated }
+            quickSearchBookmarksStore.write(
+                StoreEnvelope(1, System.currentTimeMillis(), latest.map(QuickSearchBookmarkDto::fromDomain))
+            )
+        }
+        return updated
+    }
+
+    fun removeQuickSearchBookmark(id: String): List<QuickSearchBookmark> {
+        val updated = synchronized(historyLock) {
+            loadQuickSearchBookmarks().filterNot { it.id == id }.also {
+                cachedQuickSearchBookmarks = it
+            }
+        }
+        ioScheduler.execute {
+            val latest = synchronized(historyLock) { cachedQuickSearchBookmarks ?: updated }
+            quickSearchBookmarksStore.write(
+                StoreEnvelope(1, System.currentTimeMillis(), latest.map(QuickSearchBookmarkDto::fromDomain))
+            )
+        }
+        return updated
+    }
+
+    fun clearQuickSearchBookmarks() {
+        synchronized(historyLock) {
+            cachedQuickSearchBookmarks = emptyList()
+        }
+        ioScheduler.execute {
+            quickSearchBookmarksStore.write(StoreEnvelope(1, System.currentTimeMillis(), emptyList()))
+        }
+    }
+
     // ---- 0ms Cold-Start Browse Snapshot Cache ----
 
     fun saveBrowseSnapshotAsync(site: EhSite, tab: SearchTab, items: List<GallerySummary>) {
@@ -1109,6 +1422,11 @@ class IgonsoSettingsStore(context: Context) {
             ?: fallback.commentFilterKeywords
         return IgonsoUiPrefs(
             gridColumns = obj.optInt("gridColumns", fallback.gridColumns).coerceIn(2, 3),
+            gridColumnsHome = obj.optInt("gridColumnsHome", fallback.gridColumnsHome).coerceIn(0, 6),
+            gridColumnsFavorites = obj.optInt("gridColumnsFavorites", fallback.gridColumnsFavorites).coerceIn(0, 6),
+            gridColumnsSearch = obj.optInt("gridColumnsSearch", fallback.gridColumnsSearch).coerceIn(0, 6),
+            gridColumnsHistory = obj.optInt("gridColumnsHistory", fallback.gridColumnsHistory).coerceIn(0, 6),
+            gridColumnsDetailPreview = obj.optInt("gridColumnsDetailPreview", fallback.gridColumnsDetailPreview).coerceIn(0, 6),
             onlyChinese = obj.optBoolean("onlyChinese", fallback.onlyChinese),
             hideAi = obj.optBoolean("hideAi", fallback.hideAi),
             blockedTags = blocked.distinct(),
@@ -1127,6 +1445,43 @@ class IgonsoSettingsStore(context: Context) {
             readerBgMode = sanitizeReaderBgMode(obj.optString("readerBgMode") ?: fallback.readerBgMode),
             autoScrollSpeed = obj.optInt("autoScrollSpeed", fallback.autoScrollSpeed).coerceIn(1, 10),
             showReaderTelemetry = obj.optBoolean("showReaderTelemetry", fallback.showReaderTelemetry),
+            readerCustomBrightnessEnabled = obj.optBoolean("readerCustomBrightnessEnabled", fallback.readerCustomBrightnessEnabled),
+            readerBrightnessLevel = obj.optInt("readerBrightnessLevel", fallback.readerBrightnessLevel).coerceIn(-75, 100),
+            readerShowPageGap = obj.optBoolean("readerShowPageGap", fallback.readerShowPageGap),
+            readerWidthPercent = obj.optInt("readerWidthPercent", fallback.readerWidthPercent).coerceIn(70, 100),
+            readerPrefetchCount = obj.optInt("readerPrefetchCount", fallback.readerPrefetchCount).coerceIn(0, 6),
+            readerSplitWidePages = obj.optBoolean("readerSplitWidePages", fallback.readerSplitWidePages),
+            volumeKeyInvert = obj.optBoolean("volumeKeyInvert", fallback.volumeKeyInvert),
+            hideBottomNavBar = obj.optBoolean("hideBottomNavBar", fallback.hideBottomNavBar),
+            tabletSplitLayout = obj.optBoolean("tabletSplitLayout", fallback.tabletSplitLayout),
+            customDownloadTreeUri = fallback.customDownloadTreeUri, // Device-scoped SAF URI never blindly overwritten
+            webDavAutoSyncOnStart = obj.optBoolean("webDavAutoSyncOnStart", fallback.webDavAutoSyncOnStart),
+        )
+    }
+
+    private fun parseQuickSearchBookmarkSafe(obj: JsonObject): QuickSearchBookmark? {
+        val id = obj.optString("id").orEmpty().ifBlank { java.util.UUID.randomUUID().toString() }
+        val name = obj.optString("name").orEmpty().trim()
+        if (name.isEmpty()) return null
+        val cats = obj.optStringList("categoryNames").orEmpty()
+            .filter { runCatching { EhCategory.valueOf(it) }.isSuccess }.distinct()
+        return QuickSearchBookmark(
+            id = id,
+            name = name.take(64),
+            tabName = obj.optString("tabName").orEmpty().ifBlank { SearchTab.FRONT.name },
+            toplistPeriodName = obj.optString("toplistPeriodName").orEmpty().ifBlank { "YESTERDAY" },
+            keyword = obj.optString("keyword").orEmpty(),
+            categoryNames = cats,
+            minRating = obj.optInt("minRating", 0).coerceIn(0, 5),
+            minPages = obj.optInt("minPages", 0).coerceAtLeast(0),
+            maxPages = obj.optInt("maxPages", 0).coerceAtLeast(0),
+            showExpunged = obj.optBoolean("showExpunged", false),
+            onlyChinese = obj.optBoolean("onlyChinese", false),
+            hideAi = obj.optBoolean("hideAi", false),
+            nextCursor = obj.optString("nextCursor")?.takeIf { it.isNotBlank() },
+            jump = obj.optString("jump")?.takeIf { it.isNotBlank() },
+            range = if (obj.has("range")) obj.optInt("range", -1).takeIf { it in 0..100 } else null,
+            createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
         )
     }
 
@@ -1180,7 +1535,7 @@ class IgonsoSettingsStore(context: Context) {
     }
 
     private fun sanitizeReaderBgMode(raw: String?): String = when (raw) {
-        "BLACK", "DARK_GRAY", "SEPIA_DARK" -> raw
+        "BLACK", "DARK_GRAY", "WHITE", "SEPIA_DARK" -> raw
         else -> "BLACK"
     }
 
@@ -1224,6 +1579,7 @@ class IgonsoSettingsStore(context: Context) {
         const val MAX_READ_PROGRESS = 2_000
         const val MAX_GALLERY_MODES = 500
         const val MAX_PAGE_BOOKMARKS = 300
+        const val MAX_QUICK_SEARCH_BOOKMARKS = 80
         const val KEY_SITE = "site"
         const val KEY_ROUTING = "routing"
         const val KEY_PROXY_TYPE = "proxy_type"
@@ -1244,6 +1600,11 @@ class IgonsoSettingsStore(context: Context) {
         const val KEY_COOKIE_UCONFIG = "cookie_uconfig"
         const val KEY_PALETTE = "palette"
         const val KEY_GRID_COLUMNS = "grid_columns"
+        const val KEY_GRID_COLUMNS_HOME = "grid_columns_home"
+        const val KEY_GRID_COLUMNS_FAVORITES = "grid_columns_favorites"
+        const val KEY_GRID_COLUMNS_SEARCH = "grid_columns_search"
+        const val KEY_GRID_COLUMNS_HISTORY = "grid_columns_history"
+        const val KEY_GRID_COLUMNS_DETAIL_PREVIEW = "grid_columns_detail_preview"
         const val KEY_ONLY_CHINESE = "only_chinese"
         const val KEY_HIDE_AI = "hide_ai"
         const val KEY_BLOCKED_TAGS = "blocked_tags"
@@ -1262,6 +1623,17 @@ class IgonsoSettingsStore(context: Context) {
         const val KEY_READER_BG_MODE = "reader_bg_mode"
         const val KEY_AUTO_SCROLL_SPEED = "auto_scroll_speed"
         const val KEY_SHOW_READER_TELEMETRY = "show_reader_telemetry"
+        const val KEY_READER_CUSTOM_BRIGHTNESS_ENABLED = "reader_custom_brightness_enabled"
+        const val KEY_READER_BRIGHTNESS_LEVEL = "reader_brightness_level"
+        const val KEY_READER_SHOW_PAGE_GAP = "reader_show_page_gap"
+        const val KEY_READER_WIDTH_PERCENT = "reader_width_percent"
+        const val KEY_READER_PREFETCH_COUNT = "reader_prefetch_count"
+        const val KEY_READER_SPLIT_WIDE_PAGES = "reader_split_wide_pages"
+        const val KEY_VOLUME_KEY_INVERT = "volume_key_invert"
+        const val KEY_HIDE_BOTTOM_NAV_BAR = "hide_bottom_nav_bar"
+        const val KEY_TABLET_SPLIT_LAYOUT = "tablet_split_layout"
+        const val KEY_CUSTOM_DOWNLOAD_TREE_URI = "custom_download_tree_uri"
+        const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync"
         const val KEY_TAG_DB_UPDATED_AT = "tag_db_updated_at"
         const val KEY_SEARCH_HISTORY = "search_history"
         const val KEY_READ_HISTORY = "read_history_json"

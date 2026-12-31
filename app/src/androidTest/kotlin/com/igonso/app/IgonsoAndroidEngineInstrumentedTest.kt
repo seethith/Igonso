@@ -34,8 +34,12 @@ class IgonsoAndroidEngineInstrumentedTest {
     @Test
     fun browseHeaderSearchAndFilterEntryWork() {
         composeRule.onNodeWithText("热门").assertIsDisplayed()
+        composeRule.onNodeWithText("最新").assertIsDisplayed()
+        composeRule.onNodeWithText("榜单").assertIsDisplayed()
         composeRule.onNodeWithTag("browse_filter_btn").assertIsDisplayed()
         composeRule.onNodeWithTag("browse_search_btn").performClick()
+        composeRule.onNodeWithTag("search_input_field").assertIsDisplayed()
+        composeRule.onNodeWithTag("search_image_lookup_btn").performClick()
         composeRule.onNodeWithText("官方以图搜本 (Image Lookup)").assertIsDisplayed()
     }
 

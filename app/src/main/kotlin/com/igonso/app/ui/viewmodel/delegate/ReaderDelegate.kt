@@ -13,6 +13,9 @@ import com.igonso.app.ui.viewmodel.ReaderMode
 import com.igonso.app.ui.viewmodel.ReaderPageState
 import com.igonso.app.ui.viewmodel.ReaderUiState
 import com.igonso.app.ui.viewmodel.platform.AndroidMediaActions
+import com.igonso.eh.model.EhHathPolicy
+import com.igonso.eh.model.EhImageResampleSize
+import com.igonso.eh.model.EhRoutingMode
 import com.igonso.eh.model.GalleryDetail
 import com.igonso.eh.pipeline.EhPageLoadResult
 import kotlinx.coroutines.CancellationException
@@ -47,18 +50,88 @@ internal class ReaderDelegate(
     @Volatile
     private var readerSessionOpen: Boolean = false
     private val activeVisibleLoadJobs = ConcurrentHashMap<Int, Job>()
+    private val consecutiveDirectSlowLoads = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile
+    private var directOptHintDismissed: Boolean = false
 
     private val _reader = MutableStateFlow(
         ReaderUiState(mode = ReaderMode.fromName(engine.settings.loadUiPrefs().readerModeName))
     )
     val reader: StateFlow<ReaderUiState> = _reader.asStateFlow()
 
+    fun onPageDimensionsResolved(gid: Long, pageIndex: Int, width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val ratio = (width.toFloat() / height.toFloat()).coerceIn(0.05f, 3f)
+        scope.launch(Dispatchers.Main.immediate) {
+            if (!readerSessionOpen) return@launch
+            _reader.update { cur ->
+                if (cur.gid != gid || cur.resolvedAspectRatios[pageIndex] == ratio) cur
+                else cur.copy(resolvedAspectRatios = cur.resolvedAspectRatios + (pageIndex to ratio))
+            }
+        }
+    }
+
+    fun dismissDirectOptimizationHint() {
+        directOptHintDismissed = true
+        _reader.update { it.copy(showDirectOptimizationHint = false) }
+    }
+
+    fun applyDirectOptimizationPreset(
+        onPolicyApplied: (EhHathPolicy, EhImageResampleSize) -> Unit = { _, _ -> },
+        onResult: (Boolean, String) -> Unit,
+    ) {
+        if (!engine.cookieJar.authCookie.isLoggedIn) {
+            onResult(false, "请先登录 E-Hentai 账号")
+            return
+        }
+        scope.launch {
+            runCatching {
+                val applied = engine.apiClient.updateAccountHathAndResampleSize(
+                    policy = EhHathPolicy.DEFAULT_PORT_ONLY,
+                    size = EhImageResampleSize.PX_1280,
+                )
+                val gid = _reader.value.gid
+                if (gid > 0L) engine.readerPipeline.invalidateGalleryMeta(gid)
+                applied
+            }.onSuccess { applied ->
+                directOptHintDismissed = true
+                consecutiveDirectSlowLoads.set(0)
+                _reader.update { it.copy(showDirectOptimizationHint = false) }
+                onPolicyApplied(applied.hathPolicy, applied.resampleSize)
+                onResult(true, "已开启官方「仅 443 端口 + 1280px 极速画质」，后续页面立即生效")
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                onResult(false, "开启失败：${err.message ?: err::class.java.simpleName}")
+            }
+        }
+    }
+
+    private fun noteDirectLoadOutcome(isSlowOrFailed: Boolean) {
+        if (directOptHintDismissed) return
+        val cfg = engine.transport.config
+        if (cfg.routingMode != EhRoutingMode.DIRECT_DOH || !engine.cookieJar.authCookie.isLoggedIn) return
+        if (!isSlowOrFailed) {
+            consecutiveDirectSlowLoads.set(0)
+            return
+        }
+        if (consecutiveDirectSlowLoads.incrementAndGet() >= 2) {
+            _reader.update { cur ->
+                if (cur.gid > 0L && !cur.isOfflineSession && !cur.showDirectOptimizationHint) {
+                    cur.copy(showDirectOptimizationHint = true)
+                } else cur
+            }
+        }
+    }
+
     fun onPrefetchedPageReady(gid: Long, pageIndex: Int, media: DecodedReaderMedia) {
         scope.launch(Dispatchers.Main.immediate) {
             if (!readerSessionOpen) return@launch
             val cur = _reader.value
             val gen = readerSessionGen.get()
-            if (cur.gid == gid && kotlin.math.abs(pageIndex - cur.currentPage) <= 2) {
+            // Keep single-page Pager UI state strictly within P-1..P+1 so P+2 never evicts P-1!
+            // (P+2 stays warm in engine.pageMediaCache LRU for 0ms bounce-in upon flipping.)
+            val maxAttachDelta = if (cur.mode == ReaderMode.WEBTOON || cur.mode.isDoublePage) 2 else 1
+            if (cur.gid == gid && kotlin.math.abs(pageIndex - cur.currentPage) <= maxAttachDelta) {
                 val existing = cur.pages[pageIndex]
                 if ((existing == null || (!existing.hasContent && !existing.isLoading)) &&
                     !activeVisibleLoadJobs.containsKey(pageIndex)
@@ -121,6 +194,8 @@ internal class ReaderDelegate(
             showHud = false,
             favoriteSlot = detail.favoriteSlot,
             isOfflineSession = false,
+            allPageTokens = engine.readerPipeline.cachedPageTokens(detail.gid)
+                .ifEmpty { detail.pageTokens.sortedBy { it.pageIndex } },
         )
         onReaderPageFocused(safePage)
     }
@@ -155,9 +230,12 @@ internal class ReaderDelegate(
             engine.readerPipeline.seedGalleryDetail(offlineDetail)
             if (readerSessionOpen && readerSessionGen.get() == gen && _reader.value.gid == task.gid) {
                 _reader.update { cur ->
-                    if (cur.favoriteSlot == null && offlineDetail.favoriteSlot != null) {
-                        cur.copy(favoriteSlot = offlineDetail.favoriteSlot)
-                    } else cur
+                    val mergedTokens = engine.readerPipeline.cachedPageTokens(task.gid)
+                        .ifEmpty { offlineDetail.pageTokens.sortedBy { it.pageIndex } }
+                    cur.copy(
+                        favoriteSlot = cur.favoriteSlot ?: offlineDetail.favoriteSlot,
+                        allPageTokens = if (mergedTokens.isNotEmpty()) mergedTokens else cur.allPageTokens,
+                    )
                 }
             }
         }
@@ -198,7 +276,16 @@ internal class ReaderDelegate(
         readerSessionGen.incrementAndGet()
         cancelAllVisibleLoadJobs()
         engine.readerPipeline.cancelAllPrefetch()
-        _reader.update { it.copy(gid = 0L, pages = emptyMap(), showHud = false, jumpToPageEvent = null) }
+        _reader.update { it.copy(gid = 0L, pages = emptyMap(), showHud = false, jumpToPageEvent = null, allPageTokens = emptyList()) }
+    }
+
+    fun refreshReaderPageTokens() {
+        val gid = _reader.value.gid
+        if (gid <= 0L) return
+        val tokens = engine.readerPipeline.cachedPageTokens(gid)
+        if (tokens.size > _reader.value.allPageTokens.size) {
+            _reader.update { it.copy(allPageTokens = tokens) }
+        }
     }
 
     fun dispose() {
@@ -282,6 +369,7 @@ internal class ReaderDelegate(
                 currentPage = clamped,
                 totalPages = state.totalPages,
                 lowQuotaMode = isLowQuotaProvider(),
+                prefetchCountOverride = uiPrefsProvider().readerPrefetchCount,
             )
         }
         ensureReaderPageLoaded(clamped, forceNlReload = false)
@@ -426,7 +514,9 @@ internal class ReaderDelegate(
                         ),
                     )
                 } catch (ce: CancellationException) {
-                    updateReaderPageState(gid, sessionGen, ReaderPageState(pageIndex = pageIndex, placeholderSprite = spriteThumb, isLoading = false))
+                    if (activeVisibleLoadJobs[pageIndex] === offlineJob) {
+                        updateReaderPageState(gid, sessionGen, ReaderPageState(pageIndex = pageIndex, placeholderSprite = spriteThumb, isLoading = false))
+                    }
                     throw ce
                 } catch (err: Throwable) {
                     updateReaderPageState(
@@ -462,6 +552,7 @@ internal class ReaderDelegate(
         }
         lateinit var loadJob: Job
         loadJob = scope.launch {
+            val lastProgressUiMs = AtomicLong(0L)
             try {
                 var loadResult = engine.readerPipeline.loadVisiblePage(
                     gid = gid,
@@ -474,6 +565,28 @@ internal class ReaderDelegate(
                             val cur = _reader.value.pages[pageIndex]
                             if (cur != null && cur.isLoading && !cur.hasContent) {
                                 updateReaderPageState(gid, sessionGen, cur.copy(statusText = status))
+                            }
+                        }
+                    },
+                    onProgress = { bytesRead, contentLength, elapsedMs ->
+                        val nowMs = System.currentTimeMillis()
+                        val prevMs = lastProgressUiMs.get()
+                        if (nowMs - prevMs >= 160L && lastProgressUiMs.compareAndSet(prevMs, nowMs)) {
+                            val speedKb = if (elapsedMs > 0L) (bytesRead * 1_000L / elapsedMs) / 1024L else 0L
+                            scope.launch(Dispatchers.Main.immediate) {
+                                if (!readerSessionOpen || readerSessionGen.get() != sessionGen) return@launch
+                                val cur = _reader.value.pages[pageIndex]
+                                if (cur != null && cur.isLoading && !cur.hasContent) {
+                                    updateReaderPageState(
+                                        gid,
+                                        sessionGen,
+                                        cur.copy(
+                                            downloadBytesRead = bytesRead,
+                                            downloadContentLength = contentLength,
+                                            downloadSpeedKbPerSec = speedKb,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     },
@@ -502,6 +615,9 @@ internal class ReaderDelegate(
                         isOriginQuality = loadResult.hathNode.startsWith("e-hentai-origin"),
                     ),
                 )
+                noteDirectLoadOutcome(
+                    isSlowOrFailed = !loadResult.fromDiskCache && (loadResult.totalMs >= 5_500L || loadResult.nlSwitchCount >= 2),
+                )
                 onRefreshTelemetry()
             } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
                 updateReaderPageState(
@@ -514,9 +630,12 @@ internal class ReaderDelegate(
                         error = "第 $pageIndex 页加载超时，点击下方按钮换线重试",
                     ),
                 )
+                noteDirectLoadOutcome(isSlowOrFailed = true)
                 onRefreshTelemetry()
             } catch (ce: CancellationException) {
-                updateReaderPageState(gid, sessionGen, ReaderPageState(pageIndex = pageIndex, placeholderSprite = spriteThumb, isLoading = false))
+                if (activeVisibleLoadJobs[pageIndex] === loadJob) {
+                    updateReaderPageState(gid, sessionGen, ReaderPageState(pageIndex = pageIndex, placeholderSprite = spriteThumb, isLoading = false))
+                }
                 throw ce
             } catch (err: Throwable) {
                 updateReaderPageState(
@@ -529,6 +648,7 @@ internal class ReaderDelegate(
                         error = err.message ?: err::class.java.simpleName,
                     ),
                 )
+                noteDirectLoadOutcome(isSlowOrFailed = true)
                 onRefreshTelemetry()
             } finally {
                 activeVisibleLoadJobs.remove(pageIndex, loadJob)
@@ -600,12 +720,14 @@ internal class ReaderDelegate(
                 val sizeMb = res.bytes / (1024f * 1024f)
                 onResult(true, "已加载官方原图 (${"%.2f".format(sizeMb)} MB · ${media.sourceWidth}×${media.sourceHeight})")
             } catch (ce: CancellationException) {
-                updateReaderPageState(
-                    gid = gid,
-                    sessionGen = sessionGen,
-                    pageState = prev?.copy(isLoading = false, statusText = "")
-                        ?: ReaderPageState(pageIndex = pageIndex, placeholderSprite = spriteThumb, isLoading = false),
-                )
+                if (activeVisibleLoadJobs[pageIndex] === originJob) {
+                    updateReaderPageState(
+                        gid = gid,
+                        sessionGen = sessionGen,
+                        pageState = prev?.copy(isLoading = false, statusText = "")
+                            ?: ReaderPageState(pageIndex = pageIndex, placeholderSprite = spriteThumb, isLoading = false),
+                    )
+                }
                 throw ce
             } catch (err: Throwable) {
                 val msg = err.message ?: err::class.java.simpleName
@@ -657,6 +779,21 @@ internal class ReaderDelegate(
         onSearchStarted: () -> Unit,
         onError: (String) -> Unit,
     ) {
+        prepareReaderPageReverseSearch(
+            pageIndex = pageIndex,
+            onReady = { bytes, name ->
+                onSearchByImageBytes(bytes, name)
+                onSearchStarted()
+            },
+            onError = onError,
+        )
+    }
+
+    fun prepareReaderPageReverseSearch(
+        pageIndex: Int,
+        onReady: (ByteArray, String) -> Unit,
+        onError: (String) -> Unit,
+    ) {
         val st = _reader.value
         val file = st.pages[pageIndex]?.media?.file
             ?: engine.downloadManager.getDownloadedPageFile(st.gid, pageIndex)
@@ -670,8 +807,7 @@ internal class ReaderDelegate(
                 runCatching { AndroidMediaActions.prepareReverseSearchBytes(file, pageIndex) }
             }
             prepared.onSuccess { (bytes, name) ->
-                onSearchByImageBytes(bytes, name)
-                onSearchStarted()
+                onReady(bytes, name)
             }.onFailure { err ->
                 onError("准备以图搜本失败：${err.message ?: err::class.java.simpleName}")
             }
@@ -744,8 +880,9 @@ internal class ReaderDelegate(
     }
 
     private fun cancelStaleVisibleLoadJobs(focusedPage: Int) {
+        val maxDistance = if (_reader.value.mode == ReaderMode.WEBTOON) 2 else 1
         activeVisibleLoadJobs.entries.toList().forEach { (p, job) ->
-            if (kotlin.math.abs(p - focusedPage) > 1) {
+            if (kotlin.math.abs(p - focusedPage) > maxDistance) {
                 if (activeVisibleLoadJobs.remove(p, job)) {
                     job.cancel()
                 }
@@ -764,16 +901,20 @@ internal class ReaderDelegate(
             if (cur.gid != gid) return@update cur
             val nextMap = cur.pages.toMutableMap()
             nextMap[pageState.pageIndex] = pageState
-            // Tightly bound strong GPU/Hardware bitmap references (3 for pager, 4 for double, 5 for webtoon);
-            // pageMediaCache LRU still preserves nearby pages for 0ms bounce-back without blowing native RAM!
+            // Bound strong UI bitmap references generously enough that Pager never evicts P-1/P+1
+            // and Webtoon never evicts on-screen short pages (pageMediaCache LRU bounds actual RAM).
             val maxHeld = when {
-                cur.mode == ReaderMode.WEBTOON -> 5
-                cur.mode.isDoublePage -> 4
-                else -> 3
+                cur.mode == ReaderMode.WEBTOON -> 8
+                cur.mode.isDoublePage -> 5
+                else -> 4
             }
             while (nextMap.size > maxHeld) {
                 val farthest = nextMap.keys
-                    .filter { it != pageState.pageIndex && it != cur.currentPage }
+                    .filter { p ->
+                        p != pageState.pageIndex &&
+                            p != cur.currentPage &&
+                            (cur.mode == ReaderMode.WEBTOON || kotlin.math.abs(p - cur.currentPage) > 1)
+                    }
                     .maxByOrNull { kotlin.math.abs(it - cur.currentPage) }
                     ?: break
                 nextMap.remove(farthest)

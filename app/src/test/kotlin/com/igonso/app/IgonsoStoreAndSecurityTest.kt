@@ -143,6 +143,29 @@ class IgonsoStoreAndSecurityTest {
     }
 
     @Test
+    fun `route serializer preserves deep multi-level GalleryList and Detail back stack`() {
+        val deepStack = listOf(
+            IgonsoRoute.MainTabs,
+            IgonsoRoute.Detail(101L, "tok1", "https://ehgt.org/1.jpg"),
+            IgonsoRoute.GalleryList(title = "中文", keyword = "language:chinese$"),
+            IgonsoRoute.Detail(202L, "tok2", "https://ehgt.org/2.jpg"),
+            IgonsoRoute.GalleryList(title = "上传者", keyword = "uploader:\"tester\""),
+            IgonsoRoute.Search(initialKeyword = "language:chinese$ ", editingBookmarkId = "bm-1"),
+            IgonsoRoute.CommunityToplist,
+            // Transient image-lookup session should not crash or persist stale binary session id
+            IgonsoRoute.GalleryList(title = "以图搜本结果", imageLookupSessionId = "temp-session-id"),
+        )
+        val decoded = IgonsoRouteSerializer.decode(IgonsoRouteSerializer.encode(deepStack))
+        assertEquals(7, decoded.size)
+        assertEquals(IgonsoRoute.Detail(101L, "tok1", "https://ehgt.org/1.jpg"), decoded[1])
+        assertEquals(IgonsoRoute.GalleryList(title = "中文", keyword = "language:chinese$"), decoded[2])
+        assertEquals(IgonsoRoute.Detail(202L, "tok2", "https://ehgt.org/2.jpg"), decoded[3])
+        assertEquals(IgonsoRoute.GalleryList(title = "上传者", keyword = "uploader:\"tester\""), decoded[4])
+        assertEquals(IgonsoRoute.Search(initialKeyword = "language:chinese$ ", editingBookmarkId = "bm-1"), decoded[5])
+        assertEquals(IgonsoRoute.CommunityToplist, decoded[6])
+    }
+
+    @Test
     fun `encrypted cookie store preserves ciphertext on transient keystore IPC failure`() {
         val dir = Files.createTempDirectory("igonso_cookie_ipc_test").toFile()
         try {
@@ -169,5 +192,28 @@ class IgonsoStoreAndSecurityTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `webdav transport guard permits https anywhere and http only on private LAN or loopback`() {
+        // HTTPS always allowed
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("https://dav.jianguoyun.com/dav/"))
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("https://192.168.1.10:5244/dav/"))
+
+        // Private LAN / loopback / Tailscale / mDNS HTTP allowed
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("http://192.168.1.25:5244/dav"))
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("http://10.0.0.8:5005/webdav"))
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("http://172.16.4.2:8080/dav"))
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("http://100.64.0.12:5244/dav"))
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("http://nas.local:5005/dav"))
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("http://synology/dav"))
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("http://127.0.0.1:5244/dav"))
+        assertNull(com.igonso.app.data.validateWebDavServerUrl("http://localhost:5244/dav"))
+
+        // Public internet plaintext HTTP strictly rejected
+        assertNotNull(com.igonso.app.data.validateWebDavServerUrl("http://dav.jianguoyun.com/dav/"))
+        assertNotNull(com.igonso.app.data.validateWebDavServerUrl("http://8.8.8.8:5244/dav"))
+        assertNotNull(com.igonso.app.data.validateWebDavServerUrl("http://172.32.0.1:5244/dav"))
+        assertNotNull(com.igonso.app.data.validateWebDavServerUrl("ftp://192.168.1.1/dav"))
     }
 }

@@ -126,6 +126,11 @@ class IgonsoDownloadManager(
 
     init {
         rootDir.mkdirs()
+        // Prevent Android MediaStore from scanning offline manga pages into system Photos/Gallery
+        runCatching {
+            val nomedia = File(rootDir, ".nomedia")
+            if (!nomedia.exists()) nomedia.createNewFile()
+        }
         scope.launch {
             try {
                 loadPersistedIndex()
