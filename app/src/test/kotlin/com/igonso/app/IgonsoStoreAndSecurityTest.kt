@@ -216,4 +216,34 @@ class IgonsoStoreAndSecurityTest {
         assertNotNull(com.igonso.app.data.validateWebDavServerUrl("http://172.32.0.1:5244/dav"))
         assertNotNull(com.igonso.app.data.validateWebDavServerUrl("ftp://192.168.1.1/dav"))
     }
+
+    @Test
+    fun `image search workbench parses EH gallery links and strips transient route on serialize`() {
+        assertEquals(
+            3745801L to "ab12cd34ef",
+            com.igonso.app.ui.screens.parseWorkbenchEhGalleryUrl("https://e-hentai.org/g/3745801/AB12CD34EF/?p=1"),
+        )
+        assertEquals(
+            4448312L to "9876543210",
+            com.igonso.app.ui.screens.parseWorkbenchEhGalleryUrl("https://exhentai.org/g/4448312/9876543210/"),
+        )
+        assertNull(com.igonso.app.ui.screens.parseWorkbenchEhGalleryUrl("https://soutubot.moe/"))
+        assertNull(com.igonso.app.ui.screens.parseWorkbenchEhGalleryUrl("https://saucenao.com/search.php"))
+
+        assertEquals(
+            com.igonso.app.ui.screens.ImageSearchEngine.YANDEX,
+            com.igonso.app.ui.screens.ImageSearchEngine.fromNameOrDefault("yandex"),
+        )
+        assertEquals(
+            com.igonso.app.ui.screens.ImageSearchEngine.SOUTUBOT,
+            com.igonso.app.ui.screens.ImageSearchEngine.fromNameOrDefault("unknown"),
+        )
+
+        val stack = listOf(
+            IgonsoRoute.MainTabs,
+            IgonsoRoute.ImageSearchWorkbench(initialEngine = "SAUCENAO", imageLookupSessionId = "tmp-1"),
+        )
+        val decoded = IgonsoRouteSerializer.decode(IgonsoRouteSerializer.encode(stack))
+        assertEquals(listOf(IgonsoRoute.MainTabs), decoded)
+    }
 }

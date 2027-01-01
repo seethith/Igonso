@@ -45,6 +45,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -412,7 +413,14 @@ class EhApiClient(
             EhHtmlParser.parseGalleryTorrents(html)
         }
 
-    /** Official E-Hentai Reverse Image Search (`upld.e-hentai.org/image_lookup.php`). */
+    /**
+     * Official E-Hentai / ExHentai Reverse Image Search (`upld.{e-hentai,exhentai}.org/image_lookup.php`).
+     * Two-stage resilient pipeline:
+     * 1. Upload image with generous timeout & `followRedirects = false` to capture the `302 Location` (`?f_shash=...`)
+     *    or detect immediate plain-text server rejections (e.g. invalid format / rate limit).
+     * 2. Fetch the redirected `?f_shash=...` result list through [multiIpRacer] for fast multi-IP racing
+     *    and return [GalleryListPage.resolvedLookupUrl] so callers can paginate (`loadMore`).
+     */
     suspend fun searchByImage(
         imageBytes: ByteArray,
         fileName: String = "lookup.jpg",
@@ -443,13 +451,83 @@ class EhApiClient(
             .header("User-Agent", EhDualChannelTransport.DEFAULT_USER_AGENT)
             .header("Referer", "${urlBuilder.baseUrl()}/")
             .build()
-        val (body, ct) = awaitCall(transport.controlClient.newCall(req)).use { resp ->
-            if (!resp.isSuccessful) throw EhHttpException(resp.code)
-            resp.body.string() to resp.header("Content-Type")
+        val uploadClient = transport.controlClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .writeTimeout(35, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+
+        var redirectUrl: String? = null
+        var inlineBody: String? = null
+        var inlineCt: String? = null
+
+        awaitCall(uploadClient.newCall(req)).use { resp ->
+            if (resp.isRedirect) {
+                val rawLoc = resp.header("Location")?.trim().orEmpty()
+                val resolved = req.url.resolve(rawLoc)
+                    ?: throw EhException("以图搜本跳转地址无效，请重试")
+                val shashParam = resolved.queryParameter("f_shash")
+                if (shashParam != null && shashParam.isBlank()) {
+                    throw EhException("服务器未能识别该图片格式，请换一张清晰的 JPG / PNG 完整原图重试")
+                }
+                redirectUrl = resolved.toString()
+            } else if (!resp.isSuccessful) {
+                throw EhHttpException(resp.code)
+            } else {
+                inlineBody = resp.body.string()
+                inlineCt = resp.header("Content-Type")
+            }
         }
-        EhHtmlParser.checkBlockingErrors(body, ct, isExHentai = isExSite())
-        EhHtmlParser.parseGalleryList(body)
+
+        val targetResultUrl = redirectUrl
+        if (targetResultUrl != null) {
+            val (html, ct) = multiIpRacer.fetchControlHtmlRaced(targetResultUrl)
+            EhHtmlParser.checkBlockingErrors(html, ct, isExHentai = isExSite())
+            return@withContext EhHtmlParser.parseGalleryList(html).copy(resolvedLookupUrl = targetResultUrl)
+        }
+
+        val body = inlineBody.orEmpty()
+        EhHtmlParser.checkBlockingErrors(body, inlineCt, isExHentai = isExSite())
+        val parsed = EhHtmlParser.parseGalleryList(body)
+        if (parsed.items.isEmpty() && !looksLikeGalleryListHtml(body)) {
+            val plainMessage = Jsoup.parse(body).text().trim().take(180)
+            if (plainMessage.isNotBlank() &&
+                !plainMessage.contains("No unfiltered results", ignoreCase = true) &&
+                !plainMessage.contains("No hits found", ignoreCase = true)
+            ) {
+                throw EhException("以图搜本失败：$plainMessage")
+            }
+        }
+        parsed
     }
+
+    /** Fetches subsequent pagination pages (`?next=...`) of a resolved image-lookup result URL. */
+    suspend fun fetchGalleryListByUrl(
+        baseUrl: String,
+        nextCursor: String? = null,
+    ): GalleryListPage = withContext(Dispatchers.IO) {
+        val parsedBase = baseUrl.toHttpUrlOrNull() ?: throw EhException("无效的列表地址")
+        val targetUrl = if (!nextCursor.isNullOrBlank()) {
+            parsedBase.newBuilder()
+                .removeAllQueryParameters("prev")
+                .setQueryParameter("next", nextCursor)
+                .build()
+                .toString()
+        } else {
+            baseUrl
+        }
+        val (html, ct) = multiIpRacer.fetchControlHtmlRaced(targetUrl)
+        EhHtmlParser.checkBlockingErrors(html, ct, isExHentai = isExSite())
+        EhHtmlParser.parseGalleryList(html).copy(resolvedLookupUrl = baseUrl)
+    }
+
+    private fun looksLikeGalleryListHtml(html: String): Boolean =
+        html.contains("class=\"itg", ignoreCase = true) ||
+            html.contains("id=\"searchbox\"", ignoreCase = true) ||
+            html.contains("No unfiltered results", ignoreCase = true) ||
+            html.contains("No hits found", ignoreCase = true)
 
     suspend fun fetchGalleryDetail(
         gid: Long,

@@ -27,9 +27,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -117,6 +120,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -138,6 +142,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.ColorUtils
 import com.igonso.app.data.IgonsoEngine
+import com.igonso.app.ui.interaction.SilkFeatheredGradients
 import com.igonso.app.ui.screens.EhAsyncBitmapImage
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.eh.model.FavoriteFolder
@@ -146,7 +151,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -420,13 +425,7 @@ fun HitonseeTopBar(
     actions: @Composable () -> Unit = {},
 ) {
     val bgColor = MaterialTheme.colorScheme.background
-    val topFeather = remember(bgColor) {
-        Brush.verticalGradient(
-            0.0f to bgColor,
-            0.82f to bgColor.copy(alpha = 0.94f),
-            1.0f to Color.Transparent,
-        )
-    }
+    val topFeather = remember(bgColor) { SilkFeatheredGradients.topSilkFeather(bgColor) }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -820,18 +819,14 @@ fun BorderlessFeatheredBottomBar(
     onTabSelected: (MainAppTab) -> Unit,
     onActiveTabReselected: () -> Unit = {},
     pagerPosition: Float? = null,
+    navigationBarInset: Dp = 0.dp,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
     val bgColor = MaterialTheme.colorScheme.background
-    val featherBrush = remember(bgColor) {
-        Brush.verticalGradient(
-            0.0f to Color.Transparent,
-            0.40f to bgColor.copy(alpha = 0.86f),
-            1.0f to bgColor,
-        )
-    }
+    val featherBrush = remember(bgColor) { SilkFeatheredGradients.bottomSilkFeather(bgColor) }
     val barHeight = 52.dp
+    val featherHeadroom = 36.dp
     val animatedIndex by animateFloatAsState(
         targetValue = selectedTab.index.toFloat(),
         animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
@@ -845,9 +840,9 @@ fun BorderlessFeatheredBottomBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(barHeight + 12.dp)
+            .height(barHeight + featherHeadroom + navigationBarInset)
             .background(featherBrush)
-            .padding(top = 12.dp),
+            .padding(top = featherHeadroom, bottom = navigationBarInset),
         contentAlignment = Alignment.BottomCenter,
     ) {
         BoxWithConstraints(
@@ -908,7 +903,7 @@ fun BorderlessFeatheredBottomBar(
                 }
             }
 
-            // Gliding & stretching 5dp primary accent dot
+            // Gliding & stretching 5dp monochrome optical pure-white indicator dot (1:1 Hitonsee v1.4.0)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -920,7 +915,7 @@ fun BorderlessFeatheredBottomBar(
                     .size(dotWidth)
                     .graphicsLayer { scaleX = dotStretchX }
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primary),
+                    .background(SilkFeatheredGradients.OpticalPureWhite),
             )
         }
     }
@@ -1429,10 +1424,10 @@ internal fun computeDragScrollTarget(
 }
 
 /**
- * 1:1 Hitonsee 极简右侧快速滚动条（GPU 零重组零重排 120Hz 版本）：
- * - 平时完全隐藏不占空间，滑动或拖动时从右缘柔和滑入，停止 1.1s 后平滑淡出；
- * - 滚动比例使用恒定视口行数公式 + 零内存分配扫描，并通过 `graphicsLayer { translationY }` 纯 GPU 阶段更新；
- * - 拖动时带行内像素偏移量，且通过 `snapshotFlow.collectLatest` 合并去重协程，拖动与甩滑均丝滑跟手。
+ * 1:1 Hitonsee 极简右侧快速滚动条（防卡死 / 120Hz 零重组稳定版）：
+ * - 平时隐藏不占交互区域；滑动或拖动时从右缘柔和滑入，停止 1.1s 后平滑淡出；
+ * - 使用 `Modifier.offset { IntOffset(...) }` 在 Layout Placement 阶段更新位置（滚动全程零重组且无 `derivedStateOf` / 嵌套 `graphicsLayer` 漏刷新）；
+ * - 拖动采用 `awaitEachGesture + awaitFirstDown` 零延迟接管、`systemGestureExclusion()` 避让系统侧滑返回，并通过 `snapshotFlow.conflate().collect` 确保每次 `scrollToItem` 完整落位、绝不被 120Hz 触摸采样反复取消卡死。
  */
 @Composable
 fun BoxScope.HitonseeLazyGridFastScrollOverlay(
@@ -1448,11 +1443,13 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val resolvedItemCount = if (itemCount >= 0) itemCount else gridState.layoutInfo.totalItemsCount
+    if (resolvedItemCount < minItemsForFastScroll) return
+
     val currentItemCount by rememberUpdatedState(resolvedItemCount)
     val currentHeaderOffset by rememberUpdatedState(headerOffset)
     val currentExplicitColumns by rememberUpdatedState(columns.coerceAtLeast(0))
     // 缓存最近一次有效行高与列数，切换列数时重置行高避免旧列高污染新布局。
-    val cachedMetrics = remember(columns) { intArrayOf(0, if (columns > 0) columns else 3) } // [rowStridePx, columns]
+    val cachedMetrics = remember(columns) { intArrayOf(0, if (columns > 0) columns else 2) } // [rowStridePx, columns]
 
     var isDragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
@@ -1480,7 +1477,7 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
         val contentEndExclusive = offset + currentItemCount
         for (i in visible.indices) {
             val item = visible[i]
-            // 严格过滤掉顶部 header 和底部 loading/retry footer，防止全宽条目把行高或列数污染成 1！
+            // 严格过滤掉顶部 header 和底部 loading/retry footer，防止全宽条目把行高或列数污染成 1。
             if (item.index in offset until contentEndExclusive) {
                 firstContent = item
                 break
@@ -1511,35 +1508,34 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
                 layoutInfo.beforeContentPadding -
                 layoutInfo.afterContentPadding
             ).coerceAtLeast(1)
-        return Triple(cachedMetrics[0], cachedMetrics[1], viewportPx)
+        val safeStride = if (cachedMetrics[0] > 0) cachedMetrics[0] else (viewportPx / 3).coerceAtLeast(1)
+        val safeCols = cachedMetrics[1].coerceAtLeast(1)
+        return Triple(safeStride, safeCols, viewportPx)
     }
 
-    // 显式使用 derivedStateOf 追踪所有滚动与拖拽状态，保证 graphicsLayer 120Hz 零重组且永不漏刷新。
-    val scrollFractionState = remember(gridState, columns) {
-        derivedStateOf {
-            if (isDragging) {
-                dragFraction
-            } else {
-                val (stride, cols, viewportPx) = readLayoutMetrics()
-                computeGridScrollFraction(
-                    firstVisibleItemIndex = gridState.firstVisibleItemIndex,
-                    firstVisibleItemScrollOffset = gridState.firstVisibleItemScrollOffset,
-                    rowStridePx = stride,
-                    viewportHeightPx = viewportPx,
-                    totalContentCount = currentItemCount,
-                    headerOffset = currentHeaderOffset,
-                    columns = cols,
-                )
-            }
-        }
+    fun computeCurrentFraction(): Float {
+        if (isDragging) return dragFraction.coerceIn(0f, 1f)
+        val (stride, cols, viewportPx) = readLayoutMetrics()
+        return computeGridScrollFraction(
+            firstVisibleItemIndex = gridState.firstVisibleItemIndex,
+            firstVisibleItemScrollOffset = gridState.firstVisibleItemScrollOffset,
+            rowStridePx = stride,
+            viewportHeightPx = viewportPx,
+            totalContentCount = currentItemCount,
+            headerOffset = currentHeaderOffset,
+            columns = cols,
+        )
     }
 
-    // 拖动时仅消费最新比例，带像素偏移平滑定位，避免堆积 scrollToItem 协程。
+    // 关键修复：使用 conflate().collect 替代 collectLatest！
+    // 120Hz/240Hz 拖动采样下 collectLatest 会反复取消尚未完成布局的 scrollToItem 导致列表假死；
+    // conflate() 保证每次 scrollToItem 完整落位后立即消费最新 dragFraction，跟手且永不卡死。
     LaunchedEffect(isDragging) {
         if (!isDragging) return@LaunchedEffect
         snapshotFlow { dragFraction }
             .distinctUntilChanged()
-            .collectLatest { fraction ->
+            .conflate()
+            .collect { fraction ->
                 val (stride, cols, viewportPx) = readLayoutMetrics()
                 val (targetIndex, subOffset) = computeDragScrollTarget(
                     fraction = fraction,
@@ -1553,7 +1549,7 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
             }
     }
 
-    val shouldShow = barVisible && resolvedItemCount >= minItemsForFastScroll
+    val shouldShow = barVisible || isDragging
     val barProgress by animateFloatAsState(
         targetValue = if (shouldShow) 1f else 0f,
         animationSpec = tween(
@@ -1571,7 +1567,7 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
         targetValue = if (isDragging) {
             MaterialTheme.colorScheme.primary
         } else {
-            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.44f)
+            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
         },
         animationSpec = tween(durationMillis = 120),
         label = "fast-scroll-thumb-color",
@@ -1586,18 +1582,21 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
         label = "fast-scroll-bubble-progress",
     )
 
-    if (resolvedItemCount < minItemsForFastScroll || barProgress <= 0.005f) return
+    val touchInteractive = shouldShow || barProgress > 0.05f
+    val currentTouchInteractive by rememberUpdatedState(touchInteractive)
 
     val thumbHeight = 48.dp
     val thumbHeightPx = with(density) { thumbHeight.toPx() }
+    val exclusionHeight = 112.dp
+    val exclusionExtraHalfPx = with(density) { ((exclusionHeight - thumbHeight) / 2f).toPx() }
     val hiddenSlideOffsetPx = with(density) { 10.dp.toPx() }
 
     BoxWithConstraints(
         modifier = modifier
             .align(Alignment.CenterEnd)
             .fillMaxHeight()
-            .padding(top = topPadding + 12.dp, bottom = bottomPadding + 20.dp, end = 3.dp)
-            .width(26.dp)
+            .padding(top = topPadding + 12.dp, bottom = bottomPadding + 20.dp, end = 2.dp)
+            .width(32.dp)
             .graphicsLayer {
                 alpha = barProgress
                 translationX = (1f - barProgress) * hiddenSlideOffsetPx
@@ -1606,39 +1605,64 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
         val trackHeightPx = with(density) { maxHeight.toPx() }
         val travelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
         val currentTravelPx by rememberUpdatedState(travelPx)
+        val currentTrackHeightPx by rememberUpdatedState(trackHeightPx)
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    try {
-                        detectVerticalDragGestures(
-                            onDragStart = { startOffset ->
-                                isDragging = true
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                dragFraction = ((startOffset.y - thumbHeightPx / 2f) / currentTravelPx).coerceIn(0f, 1f)
-                            },
-                            onVerticalDrag = { change, _ ->
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        if (!currentTouchInteractive) return@awaitEachGesture
+                        down.consume()
+                        isDragging = true
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        dragFraction = ((down.position.y - thumbHeightPx / 2f) / currentTravelPx).coerceIn(0f, 1f)
+                        try {
+                            val pointerId = down.id
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
                                 change.consume()
                                 dragFraction = ((change.position.y - thumbHeightPx / 2f) / currentTravelPx).coerceIn(0f, 1f)
-                            },
-                            onDragEnd = { isDragging = false },
-                            onDragCancel = { isDragging = false },
-                        )
-                    } finally {
-                        // 无论手势是被外层 Pager / 系统侧滑返回还是重组取消，确保永不把 isDragging 卡死为 true！
-                        isDragging = false
+                            }
+                        } finally {
+                            // 无论手势正常抬起、被中断还是退出，确保永不把 isDragging 卡死为 true。
+                            isDragging = false
+                        }
                     }
                 },
         ) {
-            // 纯 Draw/GPU 阶段位移：滚动全程零重组、零 Relayout，120Hz 丝滑跟手。
+            // 仅在滚动条可见时动态注册滑块附近 112dp 的系统侧滑返回避让区（严格小于 Android 200dp 单边上限），
+            // 既防止右缘拖拽被系统返回手势劫持，又不影响滚动条隐藏时的正常侧滑返回。
+            if (touchInteractive) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset {
+                            val rawY = (computeCurrentFraction() * currentTravelPx - exclusionExtraHalfPx).roundToInt()
+                            val maxExclY = (currentTrackHeightPx - exclusionHeight.toPx()).roundToInt().coerceAtLeast(0)
+                            IntOffset(0, rawY.coerceIn(0, maxExclY))
+                        }
+                        .width(32.dp)
+                        .height(exclusionHeight)
+                        .systemGestureExclusion(),
+                )
+            }
+
+            // Layout Placement 阶段位移：滚动全程零重组、位置与手势坐标严格同步、杜绝嵌套 graphicsLayer 漏刷。
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .graphicsLayer {
-                        translationY = scrollFractionState.value * currentTravelPx
+                    .offset {
+                        val y = (computeCurrentFraction() * currentTravelPx).roundToInt()
+                        IntOffset(0, y.coerceIn(0, currentTravelPx.roundToInt()))
                     }
-                    .padding(end = 2.dp)
+                    .padding(end = 3.dp)
                     .width(thumbWidth)
                     .height(thumbHeight)
                     .clip(RoundedCornerShape(50))
@@ -1649,18 +1673,21 @@ fun BoxScope.HitonseeLazyGridFastScrollOverlay(
         if (bubbleProgress > 0.01f) {
             val displayIndex = ((dragFraction * (resolvedItemCount - 1)).roundToInt() + 1)
                 .coerceIn(1, resolvedItemCount)
-            val bubbleOffsetX = with(density) { -30.dp.toPx() }
+            val bubbleOffsetX = with(density) { -36.dp.toPx() }
             val bubbleSlideX = with(density) { 8.dp.toPx() }
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .offset {
+                        val y = (dragFraction * currentTravelPx).roundToInt()
+                        IntOffset(0, y.coerceIn(0, currentTravelPx.roundToInt()))
+                    }
                     .graphicsLayer {
                         alpha = bubbleProgress
                         val s = 0.90f + 0.10f * bubbleProgress
                         scaleX = s
                         scaleY = s
                         translationX = bubbleOffsetX + (1f - bubbleProgress) * bubbleSlideX
-                        translationY = dragFraction * currentTravelPx
                     },
                 shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
@@ -1741,6 +1768,7 @@ fun IgonsoGalleryCard(
     isDownloaded: Boolean = false,
     selectionMode: Boolean = false,
     isSelected: Boolean = false,
+    columns: Int = 2,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1748,7 +1776,7 @@ fun IgonsoGalleryCard(
     val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val cardScale by animateFloatAsState(
+    val cardScaleState = animateFloatAsState(
         targetValue = if (pressed) 0.964f else 1f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
         label = "poster-card-scale",
@@ -1774,14 +1802,40 @@ fun IgonsoGalleryCard(
         if (creator.isNotBlank()) "${summary.category.zhLabel} · $creator" else summary.category.zhLabel
     }
 
+    // Compute density tier directly from screenWidthDp & columns (eliminates expensive BoxWithConstraints subcomposition per card!)
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val safeCols = columns.coerceAtLeast(1)
+    val estimatedCardWidthDp = (screenWidthDp - 20f - 10f * (safeCols - 1)) / safeCols
+    val isUltraDense = estimatedCardWidthDp < 88f
+    val isCompact = estimatedCardWidthDp < 130f
+
+    // Zero-recomposition plain bounds holder for 1:1 Hitonsee Cover Hero flight into DetailScreen
+    val cardWindowBoundsRef = remember(summary.gid) { arrayOfNulls<androidx.compose.ui.geometry.Rect>(1) }
+    val handleCardClick: () -> Unit = {
+        cardWindowBoundsRef[0]?.let { bounds ->
+            com.igonso.app.ui.interaction.DetailCoverOriginRegistry.recordTap(summary.gid, bounds)
+        }
+        onClick()
+    }
+
     val cardShape = RoundedCornerShape(6.dp)
-    BoxWithConstraints(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(0.71f)
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached && coords.size.width > 0 && coords.size.height > 0) {
+                    val topLeft = coords.localToWindow(Offset.Zero)
+                    cardWindowBoundsRef[0] = androidx.compose.ui.geometry.Rect(
+                        topLeft,
+                        Size(coords.size.width.toFloat(), coords.size.height.toFloat()),
+                    )
+                }
+            }
             .graphicsLayer {
-                scaleX = cardScale
-                scaleY = cardScale
+                val s = cardScaleState.value
+                scaleX = s
+                scaleY = s
             }
             .clip(cardShape)
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
@@ -1795,7 +1849,7 @@ fun IgonsoGalleryCard(
                     base.combinedClickable(
                         interactionSource = interactionSource,
                         indication = null,
-                        onClick = onClick,
+                        onClick = handleCardClick,
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onLongClick()
@@ -1805,13 +1859,11 @@ fun IgonsoGalleryCard(
                     base.clickable(
                         interactionSource = interactionSource,
                         indication = null,
-                        onClick = onClick,
+                        onClick = handleCardClick,
                     )
                 }
             },
     ) {
-        val isUltraDense = maxWidth < 88.dp // 5-6 columns on phone
-        val isCompact = maxWidth < 130.dp // 3-4 columns on phone
         val (langBadge, isChineseLang) = remember(summary.gid, summary.language, summary.tags, summary.title, summary.titleJpn, isCompact) {
             resolveGalleryLanguageBadge(summary, compact = isCompact)
         }

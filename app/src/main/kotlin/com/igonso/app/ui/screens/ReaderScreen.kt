@@ -283,17 +283,23 @@ fun ReaderScreen(
         }
     }
 
-    // True Immersive Fullscreen: hide system bars while reading, reveal cleanly when HUD is open
-    DisposableEffect(state.showHud) {
+    // True Immersive Fullscreen: defer initial hide until the hierarchical slide-in spring settles (~270ms)
+    // so Android DecorView WindowInsets relayout never causes a mid-transition frame hitch!
+    var enterTransitionSettled by remember { mutableStateOf(false) }
+    LaunchedEffect(state.showHud) {
         val window = (context as? Activity)?.window
         val insetsController = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         insetsController?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (state.showHud) {
+            enterTransitionSettled = true
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
         } else {
+            if (!enterTransitionSettled) {
+                delay(270L)
+                enterTransitionSettled = true
+            }
             insetsController?.hide(WindowInsetsCompat.Type.systemBars())
         }
-        onDispose {}
     }
     DisposableEffect(Unit) {
         onDispose {

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.view.HapticFeedbackConstants
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
@@ -14,10 +15,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -69,7 +75,9 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -115,6 +123,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.igonso.app.data.DownloadStatus
@@ -126,9 +135,23 @@ import com.igonso.app.ui.components.HitonseeBorderlessFilterTab
 import com.igonso.app.ui.components.HitonseeBottomSheet
 import com.igonso.app.ui.components.HitonseeDivider
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
+import com.igonso.app.ui.components.CloudMyTagsSheet
+import com.igonso.app.ui.components.HomeArcDialState
+import com.igonso.app.ui.components.HomeDialAction
+import com.igonso.app.ui.components.HomeDialTriggerIcon
 import com.igonso.app.ui.components.HitonseeLazyGridFastScrollOverlay
-import com.igonso.app.ui.components.rememberSubpixelGridScroll
-import com.igonso.app.ui.components.subpixelGridItem
+import com.igonso.app.ui.components.resolveInitialDialMode
+import com.igonso.app.ui.components.resolveMinimalHomeFilterHint
+import com.igonso.app.ui.components.resolveMinimalHomeTopTitle
+import kotlin.math.abs
+import androidx.compose.runtime.CompositionLocalProvider
+import com.igonso.app.ui.interaction.LocalGridScrolling
+import com.igonso.app.ui.interaction.ScrollLinkedChromeState
+import com.igonso.app.ui.interaction.SilkFeatheredGradients
+import com.igonso.app.ui.interaction.rememberScrollLinkedChromeConnection
 import com.igonso.app.ui.components.HitonseePullToRefreshBox
 import com.igonso.app.ui.components.HitonseeSectionCard
 import com.igonso.app.ui.components.HitonseeTagChip
@@ -148,6 +171,7 @@ import com.igonso.eh.model.SpriteRegion
 import com.igonso.eh.model.ToplistPeriod
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 
 private enum class HomeChannel(val label: String) {
     POPULAR("热门"),
@@ -166,6 +190,8 @@ fun EhAsyncBitmapImage(
     allowTapRetry: Boolean = true,
 ) {
     var retryTick by remember(url, sprite) { mutableIntStateOf(0) }
+    val isGridScrolling = LocalGridScrolling.current
+    // Pure O(1) RAM lookup on Main thread; NEVER touch disk File.exists() during composition!
     val ramCached = remember(url, sprite) { engine.getCachedCoverBitmap(url, sprite) }
     val loadState by produceState<Pair<Bitmap?, Boolean>>(
         initialValue = ramCached to (ramCached == null),
@@ -178,6 +204,16 @@ fun EhAsyncBitmapImage(
             return@produceState
         }
         value = null to true
+        // Disk cache probe runs safely off the Main thread (zero scroll jank!)
+        val diskCached = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            engine.hasDiskCachedCover(url, sprite)
+        }
+        // Hitonsee fling gate: disk-cached covers decode immediately even during fling,
+        // while uncached network covers wait until the grid settles so fast flings never flood the pool.
+        if (!diskCached && isGridScrolling()) {
+            snapshotFlow { isGridScrolling() }.first { !it }
+            delay(80L)
+        }
         var bmp = engine.loadCoverOrSprite(url, sprite)
         if (bmp == null && url.isNotBlank()) {
             delay(500L)
@@ -190,7 +226,11 @@ fun EhAsyncBitmapImage(
     val revealAnim = remember(url, sprite) { Animatable(if (ramCached != null) 1f else 0f) }
     LaunchedEffect(bmp) {
         if (bmp != null && revealAnim.value < 1f) {
-            revealAnim.animateTo(1f, tween(durationMillis = 200, easing = FastOutSlowInEasing))
+            if (isGridScrolling()) {
+                revealAnim.snapTo(1f)
+            } else {
+                revealAnim.animateTo(1f, tween(durationMillis = 180, easing = FastOutSlowInEasing))
+            }
         }
     }
 
@@ -205,14 +245,13 @@ fun EhAsyncBitmapImage(
         when {
             bmp != null -> {
                 val imgBmp = remember(bmp) { bmp.asImageBitmap() }
-                val progress = revealAnim.value
                 Image(
                     bitmap = imgBmp,
                     contentDescription = contentDescription,
                     contentScale = contentScale,
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { alpha = progress },
+                        .graphicsLayer { alpha = revealAnim.value },
                 )
             }
             isLoading -> {
@@ -247,7 +286,7 @@ fun EhAsyncBitmapImage(
  *   - 分类: `HitonseeAlphaFadingHorizontalRow` over 全部 + 10 official E-Hentai categories + right `筛选 ▾`
  * - `HitonseePullToRefreshBox` + 10dp poster wall (`IgonsoGalleryCard`, 6dp radius, zero borders).
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun BrowseScreen(
     controller: IgonsoController,
@@ -258,7 +297,13 @@ fun BrowseScreen(
     onOpenLogin: () -> Unit = {},
     onOpenBookmark: (QuickSearchBookmark) -> Unit = { controller.applyQuickSearchBookmark(it) },
     onEditBookmark: (QuickSearchBookmark) -> Unit = {},
+    statusBarInset: Dp = 0.dp,
     bottomPaddingDp: Int = 78,
+    chromeState: ScrollLinkedChromeState? = null,
+    dialState: HomeArcDialState? = null,
+    onDialAction: ((HomeDialAction) -> Unit)? = null,
+    openFilterSheetNonce: Int = 0,
+    openQuickSearchSheetNonce: Int = 0,
 ) {
     val state by controller.browse.collectAsState()
     val labState by controller.lab.collectAsState()
@@ -267,26 +312,56 @@ fun BrowseScreen(
     val downloadTasks by controller.downloadTasks.collectAsState()
     val quickSearchBookmarks by controller.quickSearchBookmarks.collectAsState()
     val context = LocalContext.current
+    val view = LocalView.current
     val density = LocalDensity.current
     val gridState = rememberLazyGridState()
     val resolvedCols = rememberGalleryGridColumns(uiPrefs.gridColumnsHome)
 
     var showFilterSheet by remember { mutableStateOf(false) }
     var showQuickSearchSheet by remember { mutableStateOf(false) }
-    var toplistMenuExpanded by remember { mutableStateOf(false) }
+    var showMyTagsSheet by remember { mutableStateOf(false) }
     var longPressedGallery by remember { mutableStateOf<GallerySummary?>(null) }
-    var topOverlayHeightPx by remember { mutableIntStateOf(0) }
-    val topOverlayHeightDp = if (topOverlayHeightPx > 0) {
-        with(density) { topOverlayHeightPx.toDp() }
-    } else 60.dp
+    var rootWidthPx by remember { mutableIntStateOf(0) }
+    var rootHeightPx by remember { mutableIntStateOf(0) }
+
+    val topBarContentHeight = 56.dp
+    val topFeatherTail = 24.dp
+    val homeTopContentPadding = statusBarInset + topBarContentHeight
+    val topBarTotalHeight = statusBarInset + topBarContentHeight + topFeatherTail
+    val topBarTotalPx = with(density) { topBarTotalHeight.toPx() }
+    val topGuardPx = with(density) { homeTopContentPadding.toPx() }
+
+    LaunchedEffect(openFilterSheetNonce) {
+        if (openFilterSheetNonce > 0) showFilterSheet = true
+    }
+    LaunchedEffect(openQuickSearchSheetNonce) {
+        if (openQuickSearchSheetNonce > 0) showQuickSearchSheet = true
+    }
 
     val effectiveOnlyChinese = state.onlyChineseOverride ?: uiPrefs.onlyChinese
     val effectiveHideAi = state.hideAiOverride ?: uiPrefs.hideAi
-
-    val channel = when (state.tab) {
-        SearchTab.TOPLIST -> HomeChannel.TOPLIST
-        SearchTab.FRONT -> HomeChannel.LATEST
-        else -> HomeChannel.POPULAR
+    val topBarTitle = remember(
+        state.isImageLookupResult,
+        state.tab,
+        state.toplistPeriod,
+        state.selectedCategories,
+    ) {
+        resolveMinimalHomeTopTitle(state)
+    }
+    val middleFilterHint = remember(
+        state.tab,
+        state.keyword,
+        state.minRating,
+        state.minPages,
+        state.maxPages,
+        state.showExpunged,
+        state.jump,
+        state.range,
+        state.activeResumeCursor,
+        effectiveOnlyChinese,
+        effectiveHideAi,
+    ) {
+        resolveMinimalHomeFilterHint(state, effectiveOnlyChinese, effectiveHideAi)
     }
 
     val progressByGid = remember(history) { history.associate { it.gid to it.lastPage } }
@@ -299,25 +374,17 @@ fun BrowseScreen(
         state.minPages > 0 || state.maxPages > 0 || state.showExpunged ||
         !state.jump.isNullOrBlank() || state.range != null || !state.activeResumeCursor.isNullOrBlank()
 
-    val activeFilterCount = listOf(
-        state.isImageLookupResult,
-        state.keyword.isNotBlank(),
-        effectiveOnlyChinese,
-        effectiveHideAi,
-        state.minRating >= 2,
-        state.minPages > 0 || state.maxPages > 0,
-        state.showExpunged,
-        state.selectedCategories.isNotEmpty(),
-        !state.jump.isNullOrBlank(),
-        state.range != null,
-        !state.activeResumeCursor.isNullOrBlank(),
-    ).count { it }
+    val hasTemporaryQuery = state.keyword.isNotBlank() ||
+        state.isImageLookupResult ||
+        !state.jump.isNullOrBlank() ||
+        state.range != null ||
+        !state.activeResumeCursor.isNullOrBlank()
 
     LaunchedEffect(Unit) {
-        if (state.tab == SearchTab.WATCHED) {
-            controller.selectTab(SearchTab.POPULAR)
-        } else if (state.items.isEmpty() && !state.isLoading && state.error.isBlank() && !state.isEmptyResult) {
-            controller.refreshBrowse()
+        if (state.items.isEmpty() && !state.isLoading && state.error.isBlank() && !state.isEmptyResult) {
+            if (state.tab != SearchTab.WATCHED || labState.authCookie.isLoggedIn) {
+                controller.refreshBrowse()
+            }
         }
     }
 
@@ -343,170 +410,127 @@ fun BrowseScreen(
     }
 
     val bgColor = MaterialTheme.colorScheme.background
-    // 1:1 Hitonsee AppGlassTopBar feathered vertical scrim: covers scroll smoothly underneath and dissolve into pure black!
-    val topFeather = remember(bgColor) {
-        Brush.verticalGradient(
-            0.0f to bgColor.copy(alpha = 0.98f),
-            0.76f to bgColor.copy(alpha = 0.90f),
-            1.0f to Color.Transparent,
-        )
+    // 1:1 Hitonsee v1.4.0 8-stop nonlinear silk top feather + full edge-to-edge 1:1 push/pull!
+    val topFeather = remember(bgColor) { SilkFeatheredGradients.topSilkFeather(bgColor) }
+    val homeChromeConn = rememberScrollLinkedChromeConnection(
+        chromeState = chromeState,
+        travelPx = topBarTotalPx,
+        canCollapse = {
+            dialState?.isOpen != true && !showFilterSheet && !showQuickSearchSheet && !showMyTagsSheet &&
+                (gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 24)
+        },
+    )
+    LaunchedEffect(state.tab, state.toplistPeriod, state.selectedCategories) {
+        chromeState?.reveal(animate = true)
     }
 
     val officialCategories = remember {
         EhCategory.entries.filter { it != EhCategory.PRIVATE }
     }
 
-    fun selectChannel(next: HomeChannel) {
-        when (next) {
-            HomeChannel.POPULAR -> controller.selectTab(SearchTab.POPULAR)
-            HomeChannel.LATEST -> controller.selectTab(SearchTab.FRONT)
-            HomeChannel.TOPLIST -> {
-                if (channel == HomeChannel.TOPLIST) {
-                    toplistMenuExpanded = true
-                } else {
-                    controller.selectTab(SearchTab.TOPLIST)
-                }
-            }
-        }
-    }
+    // Right-swipe gesture from inner-left zone (18dp..48% width) summons the monochrome optical dial
+    // cleanly without colliding with Android's far-left system edge-back or HorizontalPager!
+    val edgeGuardPx = with(density) { 18.dp.toPx() }
+    val triggerDxPx = with(density) { 20.dp.toPx() }
+    val rightSwipeDialModifier = if (dialState != null) {
+        Modifier.pointerInput(dialState, onDialAction, showFilterSheet, showQuickSearchSheet, showMyTagsSheet, longPressedGallery) {
+            if (showFilterSheet || showQuickSearchSheet || showMyTagsSheet || longPressedGallery != null) return@pointerInput
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                val w = rootWidthPx.toFloat()
+                val h = rootHeightPx.toFloat()
+                if (w <= 0f || h <= 0f) return@awaitEachGesture
+                if (down.position.x < edgeGuardPx || down.position.x > w * 0.48f) return@awaitEachGesture
+                if (down.position.y < topGuardPx) return@awaitEachGesture
 
-    // Zero channel sub-bar! Only displays compact active filter chips when filters/keywords are applied.
-    @Composable
-    fun HomeActiveFilterStrip() {
-        if (state.tab != SearchTab.TOPLIST && (state.keyword.isNotBlank() || state.isImageLookupResult || hasActiveFilter)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(top = 2.dp, bottom = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (activeFilterCount >= 2) {
-                    HitonseeTagChip(
-                        label = "清空",
-                        containerColor = OledColors.Danger.copy(alpha = 0.16f),
-                        contentColor = OledColors.Danger,
-                        onClick = { controller.resetAllFilters() },
-                    )
-                }
-                if (state.isImageLookupResult) {
-                    ActiveFilterTag("以图搜本", icon = Icons.Rounded.ImageSearch) {
-                        controller.selectTab(SearchTab.POPULAR)
+                val startPos = down.position
+                var activated = false
+                var rejected = false
+                val pointerId = down.id
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                    if (!change.pressed) {
+                        if (activated) {
+                            change.consume()
+                            dialState.finishLiveScrub(
+                                onAction = { act -> onDialAction?.invoke(act) },
+                                onConfirmHaptic = { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) },
+                            )
+                        }
+                        break
                     }
-                }
-                if (state.keyword.isNotBlank()) {
-                    ActiveFilterTag("搜: ${state.keyword}") { controller.clearKeyword() }
-                }
-                if (!state.jump.isNullOrBlank()) {
-                    ActiveFilterTag("跳转: ${formatJumpLabel(state.jump)}", icon = Icons.Rounded.Schedule) {
-                        controller.clearDateJump()
-                    }
-                }
-                if (state.range != null) {
-                    ActiveFilterTag("位置: ${state.range}%", icon = Icons.Rounded.Schedule) {
-                        controller.clearDateJump()
-                    }
-                }
-                if (!state.activeResumeCursor.isNullOrBlank()) {
-                    ActiveFilterTag("续刷锚点", icon = Icons.Rounded.Bookmarks) {
-                        controller.clearDateJump()
-                    }
-                }
-                if (effectiveOnlyChinese) {
-                    ActiveFilterTag("仅中文") {
-                        controller.applyQuickFilters(
-                            state.selectedCategories, state.minRating, state.minPages, state.maxPages, state.showExpunged,
-                            onlyChinese = false, hideAi = effectiveHideAi,
-                        )
-                    }
-                }
-                if (effectiveHideAi) {
-                    ActiveFilterTag("屏蔽 AI") {
-                        controller.applyQuickFilters(
-                            state.selectedCategories, state.minRating, state.minPages, state.maxPages, state.showExpunged,
-                            onlyChinese = effectiveOnlyChinese, hideAi = false,
-                        )
-                    }
-                }
-                if (state.minRating >= 2) {
-                    ActiveFilterTag("≥${state.minRating}★") {
-                        controller.applyQuickFilters(
-                            state.selectedCategories, 0, state.minPages, state.maxPages, state.showExpunged,
-                            onlyChinese = effectiveOnlyChinese, hideAi = effectiveHideAi,
-                        )
-                    }
-                }
-                if (state.minPages > 0 || state.maxPages > 0) {
-                    val rangeLabel = when {
-                        state.minPages > 0 && state.maxPages > 0 -> "${state.minPages}~${state.maxPages}P"
-                        state.minPages > 0 -> "≥${state.minPages}P"
-                        else -> "≤${state.maxPages}P"
-                    }
-                    ActiveFilterTag(rangeLabel) {
-                        controller.applyQuickFilters(
-                            state.selectedCategories, state.minRating, 0, 0, state.showExpunged,
-                            onlyChinese = effectiveOnlyChinese, hideAi = effectiveHideAi,
-                        )
-                    }
-                }
-                if (state.showExpunged) {
-                    ActiveFilterTag("含已删") {
-                        controller.applyQuickFilters(
-                            state.selectedCategories, state.minRating, state.minPages, state.maxPages, false,
-                            onlyChinese = effectiveOnlyChinese, hideAi = effectiveHideAi,
-                        )
-                    }
-                }
-                if (state.selectedCategories.isNotEmpty()) {
-                    val catLabel = if (state.selectedCategories.size == 1) {
-                        state.selectedCategories.first().zhLabel
-                    } else {
-                        "${state.selectedCategories.size} 个分类"
-                    }
-                    ActiveFilterTag(catLabel) {
-                        controller.applyQuickFilters(
-                            emptySet(), state.minRating, state.minPages, state.maxPages, state.showExpunged,
-                            onlyChinese = effectiveOnlyChinese, hideAi = effectiveHideAi,
-                        )
+                    if (activated) {
+                        change.consume()
+                        dialState.updateLiveScrub(change.position)
+                    } else if (!rejected) {
+                        val dx = change.position.x - startPos.x
+                        val dy = change.position.y - startPos.y
+                        if (abs(dy) > triggerDxPx * 0.9f && abs(dy) >= dx) {
+                            rejected = true
+                        } else if (dx < -triggerDxPx * 0.6f) {
+                            rejected = true
+                        } else if (dx > triggerDxPx && dx > abs(dy) * 1.45f) {
+                            activated = true
+                            change.consume()
+                            dialState.startRightSwipeScrub(
+                                initialMode = resolveInitialDialMode(state),
+                                originYFraction = (startPos.y / h).coerceIn(0.38f, 0.64f),
+                                pointerInOverlay = change.position,
+                                onHaptic = { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) },
+                            )
+                        }
                     }
                 }
             }
         }
+    } else {
+        Modifier
     }
-
-    val hasActiveFilterStrip = state.tab != SearchTab.TOPLIST &&
-        (state.keyword.isNotBlank() || state.isImageLookupResult || hasActiveFilter)
 
     // Hitonsee Box-Overlay layout: LazyVerticalGrid fills entire screen cleanly underneath the single-row feathered top bar!
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onSizeChanged {
+                rootWidthPx = it.width
+                rootHeightPx = it.height
+            }
+            .then(rightSwipeDialModifier)
             .background(bgColor),
     ) {
         HitonseePullToRefreshBox(
             isRefreshing = state.isLoading && state.items.isNotEmpty(),
             isError = state.error.isNotBlank(),
             onRefresh = { controller.refreshBrowse() },
-            indicatorTopPadding = topOverlayHeightDp,
+            indicatorTopPadding = homeTopContentPadding,
             modifier = Modifier.fillMaxSize(),
         ) {
             when {
-                state.isLoading && state.items.isEmpty() -> {
-                    Column(
+                state.tab == SearchTab.WATCHED && !labState.authCookie.isLoggedIn -> {
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = topOverlayHeightDp),
+                            .padding(top = homeTopContentPadding, bottom = bottomPaddingDp.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        if (hasActiveFilterStrip) {
-                            Box(modifier = Modifier.padding(horizontal = 10.dp)) { HomeActiveFilterStrip() }
+                        CleanEmptyBlock(
+                            icon = Icons.Rounded.Visibility,
+                            title = "登录后开启「关注订阅」",
+                            subtitle = "同步你在 E-Hentai 订阅的画师、社团与标签动态更新",
+                        ) {
+                            Button(onClick = onOpenLogin, shape = RoundedCornerShape(10.dp)) {
+                                Text("去登录账号", fontWeight = FontWeight.SemiBold)
+                            }
                         }
-                        IgonsoGallerySkeletonGrid(
-                            columns = resolvedCols,
-                            topPaddingDp = 4,
-                            bottomPaddingDp = bottomPaddingDp,
-                        )
                     }
+                }
+                state.isLoading && state.items.isEmpty() -> {
+                    IgonsoGallerySkeletonGrid(
+                        columns = resolvedCols,
+                        topPaddingDp = homeTopContentPadding.value.toInt(),
+                        bottomPaddingDp = bottomPaddingDp,
+                    )
                 }
                 state.error.isNotBlank() && state.items.isEmpty() -> {
                     val lowerErr = state.error.lowercase()
@@ -529,11 +553,8 @@ fun BrowseScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
-                            .padding(top = topOverlayHeightDp, bottom = bottomPaddingDp.dp),
+                            .padding(top = homeTopContentPadding, bottom = bottomPaddingDp.dp),
                     ) {
-                        if (hasActiveFilterStrip) {
-                            Box(modifier = Modifier.padding(horizontal = 10.dp)) { HomeActiveFilterStrip() }
-                        }
                         Spacer(Modifier.height(40.dp))
                         CleanEmptyBlock(
                             icon = Icons.Rounded.WarningAmber,
@@ -567,19 +588,34 @@ fun BrowseScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
-                            .padding(top = topOverlayHeightDp, bottom = bottomPaddingDp.dp),
+                            .padding(top = homeTopContentPadding, bottom = bottomPaddingDp.dp),
                     ) {
-                        if (hasActiveFilterStrip) {
-                            Box(modifier = Modifier.padding(horizontal = 10.dp)) { HomeActiveFilterStrip() }
-                        }
                         Spacer(Modifier.height(40.dp))
                         CleanEmptyBlock(
-                            icon = Icons.Rounded.SearchOff,
-                            title = if (state.isImageLookupResult) "以图搜本未找到匹配画廊" else "没有找到符合条件的画廊",
-                            subtitle = "可尝试放宽筛选条件、更换关键词或刷新重试",
+                            icon = if (state.tab == SearchTab.WATCHED) Icons.Rounded.Visibility else Icons.Rounded.SearchOff,
+                            title = when {
+                                state.isImageLookupResult -> "以图搜本未找到匹配画廊"
+                                state.tab == SearchTab.WATCHED -> "关注列表暂无更新"
+                                else -> "没有找到符合条件的画廊"
+                            },
+                            subtitle = if (state.tab == SearchTab.WATCHED) {
+                                "在「My Tags」订阅画师或标签后，最新画廊会自动汇总于此"
+                            } else {
+                                "可尝试放宽筛选条件、更换关键词或刷新重试"
+                            },
                         ) {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                if (hasActiveFilter || state.keyword.isNotBlank() || state.isImageLookupResult) {
+                                if (state.tab == SearchTab.WATCHED && labState.authCookie.isLoggedIn) {
+                                    Button(
+                                        onClick = {
+                                            controller.loadMyTags()
+                                            showMyTagsSheet = true
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Text("管理 My Tags")
+                                    }
+                                } else if (hasActiveFilter || state.keyword.isNotBlank() || state.isImageLookupResult) {
                                     Button(onClick = { controller.resetAllFilters() }, shape = RoundedCornerShape(10.dp)) {
                                         Text("清除筛选")
                                     }
@@ -593,61 +629,59 @@ fun BrowseScreen(
                 }
                 else -> {
                     val cols = resolvedCols
-                    val subpixelScroll = rememberSubpixelGridScroll(gridState, cols)
-                    LazyVerticalGrid(
-                        state = gridState,
-                        columns = GridCells.Fixed(cols),
-                        contentPadding = PaddingValues(
-                            start = 10.dp,
-                            end = 10.dp,
-                            top = topOverlayHeightDp,
-                            bottom = bottomPaddingDp.dp,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .nestedScroll(subpixelScroll),
-                    ) {
-                        if (hasActiveFilterStrip) {
-                            item(key = "home_active_filter_strip", span = { GridItemSpan(cols) }) {
-                                HomeActiveFilterStrip()
+                    val isHomeGridScrolling = remember(gridState) { { gridState.isScrollInProgress } }
+                    CompositionLocalProvider(LocalGridScrolling provides isHomeGridScrolling) {
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(cols),
+                            userScrollEnabled = dialState?.isOpen != true,
+                            contentPadding = PaddingValues(
+                                start = 10.dp,
+                                end = 10.dp,
+                                top = homeTopContentPadding,
+                                bottom = bottomPaddingDp.dp,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .nestedScroll(homeChromeConn),
+                        ) {
+                            items(state.items, key = { it.gid }, contentType = { "gallery_card" }) { gallery ->
+                                IgonsoGalleryCard(
+                                    engine = controller.engine,
+                                    summary = gallery,
+                                    progressPage = progressByGid[gallery.gid],
+                                    isDownloaded = gallery.gid in downloadedGids,
+                                    columns = cols,
+                                    onClick = { onOpenDetail(gallery.gid, gallery.token, gallery.coverUrl) },
+                                    onLongClick = { longPressedGallery = gallery },
+                                )
                             }
-                        }
-                        items(state.items, key = { it.gid }) { gallery ->
-                            IgonsoGalleryCard(
-                                engine = controller.engine,
-                                summary = gallery,
-                                progressPage = progressByGid[gallery.gid],
-                                isDownloaded = gallery.gid in downloadedGids,
-                                onClick = { onOpenDetail(gallery.gid, gallery.token, gallery.coverUrl) },
-                                onLongClick = { longPressedGallery = gallery },
-                                modifier = Modifier.subpixelGridItem(subpixelScroll),
-                            )
-                        }
-                        if (state.isLoadingMore) {
-                            item(span = { GridItemSpan(cols) }) {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(22.dp),
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
+                            if (state.isLoadingMore) {
+                                item(span = { GridItemSpan(cols) }) {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(22.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
                                 }
-                            }
-                        } else if (state.loadMoreError.isNotBlank()) {
-                            item(span = { GridItemSpan(cols) }) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text("加载更多失败：${state.loadMoreError}", color = OledColors.Danger, fontSize = 11.sp)
-                                    OutlinedButton(onClick = { controller.loadMoreBrowse() }, shape = RoundedCornerShape(10.dp)) {
-                                        Text("重试下一页", fontSize = 12.sp)
+                            } else if (state.loadMoreError.isNotBlank()) {
+                                item(span = { GridItemSpan(cols) }) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text("加载更多失败：${state.loadMoreError}", color = OledColors.Danger, fontSize = 11.sp)
+                                        OutlinedButton(onClick = { controller.loadMoreBrowse() }, shape = RoundedCornerShape(10.dp)) {
+                                            Text("重试下一页", fontSize = 12.sp)
+                                        }
                                     }
                                 }
                             }
@@ -657,169 +691,189 @@ fun BrowseScreen(
                         gridState = gridState,
                         itemCount = state.items.size,
                         columns = cols,
-                        headerOffset = if (hasActiveFilterStrip) 1 else 0,
-                        topPadding = topOverlayHeightDp,
+                        headerOffset = 0,
+                        topPadding = homeTopContentPadding,
                         bottomPadding = bottomPaddingDp.dp,
                     )
                 }
             }
         }
 
-        // Top Feathered Overlay Header: Single-row `热门 | 最新 | 榜单(▾)` + Filter / Quick-Search Bookmark / Search
+        // 1:1 Hitonsee v1.4.0 Frameless Silk Minimal Top Bar:
+        // - True edge-to-edge: includes statusBarInset inside and translates completely above y=0 when collapsed!
+        // - Left: Optical Dial icon + single active channel label (tap opens dial, long-press resets filters)
+        // - Middle: Transparent full-width tap-to-search region (quietly displays active filter hints with zero extra row!)
+        // - Right: Minimal naked Search icon (plus My Tags icon when in Watched mode, or clear icon for temp queries)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
+                .graphicsLayer {
+                    val collapse = if (dialState?.isOpen == true) 0f
+                    else chromeState?.collapseFraction ?: 0f
+                    translationY = -collapse * topBarTotalPx
+                    alpha = (1f - collapse * 0.80f).coerceIn(0f, 1f)
+                }
                 .background(topFeather)
-                .onSizeChanged { topOverlayHeightPx = it.height }
-                .padding(top = 4.dp, bottom = 10.dp),
+                .padding(top = statusBarInset, bottom = topFeatherTail, start = 12.dp, end = 6.dp),
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .padding(start = 12.dp, end = 6.dp),
+                    .height(topBarContentHeight),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // Left: Optical dual-arc icon + current channel label (tap -> dial, long-press -> clear filters)
                 Row(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {
+                                if (dialState != null) {
+                                    dialState.openFromButton(
+                                        initialMode = resolveInitialDialMode(state),
+                                        onHaptic = { view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) },
+                                    )
+                                } else {
+                                    showFilterSheet = true
+                                }
+                            },
+                            onLongClick = {
+                                if (hasActiveFilter || hasTemporaryQuery) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    controller.resetAllFilters()
+                                    Toast.makeText(context, "已清空全部首页筛选", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        )
+                        .padding(end = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    EditorialChannelBar(
-                        items = HomeChannel.entries,
-                        selected = channel,
-                        labelOf = { it.label },
-                        onSelect = { selectChannel(it) },
-                        itemSpacing = 14.dp,
-                        fontSizeSp = 18.5f,
+                    HomeDialTriggerIcon(
+                        tint = Color(0xFFE8E8EE),
+                        accentColor = SilkFeatheredGradients.OpticalPureWhite,
                     )
-                    if (channel == HomeChannel.TOPLIST) {
-                        Box(modifier = Modifier.padding(start = 4.dp)) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable { toplistMenuExpanded = true }
-                                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(1.dp),
-                            ) {
-                                Text(
-                                    text = state.toplistPeriod.label,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                )
-                                Icon(
-                                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                                    contentDescription = "切换榜单时段",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = toplistMenuExpanded,
-                                onDismissRequest = { toplistMenuExpanded = false },
-                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                            ) {
-                                ToplistPeriod.entries.forEach { period ->
-                                    val isCurrent = state.toplistPeriod == period
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Text(
-                                                    text = period.label,
-                                                    color = if (isCurrent) MaterialTheme.colorScheme.primary else OledColors.TextPrimary,
-                                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                                    fontSize = 13.5.sp,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                if (isCurrent) {
-                                                    Icon(
-                                                        Icons.Rounded.Check,
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.size(16.dp),
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        onClick = {
-                                            toplistMenuExpanded = false
-                                            controller.selectToplistPeriod(period)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    Text(
+                        text = topBarTitle,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.2).sp,
+                        color = Color(0xFFF5F5F7),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
 
-                // Naked Icon 1: Quick Filter
-                IconButton(
-                    onClick = { showFilterSheet = true },
+                // Middle: Transparent hidden search area (shows restrained low-saturation active filter hint if any)
+                Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .testTag("browse_filter_btn"),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.FilterList,
-                            contentDescription = "快速筛选",
-                            tint = if (hasActiveFilter) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f)
-                            },
-                            modifier = Modifier.size(22.dp),
+                        .weight(1f)
+                        .height(48.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onOpenSearch,
                         )
-                        if (hasActiveFilter) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary),
-                            )
-                        }
+                        .padding(horizontal = 4.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (middleFilterHint.isNotBlank()) {
+                        Text(
+                            text = middleFilterHint,
+                            color = Color(0xFF8A8A94),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
 
-                // Naked Icon 2: Fixed Quick Search Saved-Views Bar (distinct from bottom nav Bookmark!)
-                IconButton(
-                    onClick = { showQuickSearchSheet = true },
-                    modifier = Modifier
-                        .size(40.dp)
-                        .testTag("browse_quick_search_btn"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.LibraryBooks,
-                        contentDescription = "书签栏",
-                        tint = if (quickSearchBookmarks.isNotEmpty()) {
-                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
-                        } else {
-                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f)
+                // Right: Minimal contextual naked action(s)
+                if (state.tab == SearchTab.WATCHED && labState.authCookie.isLoggedIn) {
+                    IconButton(
+                        onClick = {
+                            controller.loadMyTags()
+                            showMyTagsSheet = true
                         },
-                        modifier = Modifier.size(20.dp),
-                    )
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Style,
+                            contentDescription = "管理云端关注标签",
+                            tint = Color(0xFFD6D6DC),
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                } else if (hasTemporaryQuery) {
+                    IconButton(
+                        onClick = {
+                            if (state.isImageLookupResult) {
+                                controller.selectTab(SearchTab.POPULAR)
+                            } else {
+                                controller.resetAllFilters()
+                            }
+                        },
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "清除临时视角",
+                            tint = Color(0xFFB4B4BC),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
 
-                // Naked Icon 3: Search (includes Image Lookup inside SearchScreen)
-                IconButton(
-                    onClick = onOpenSearch,
+                Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .testTag("browse_search_btn"),
+                        .size(44.dp)
+                        .testTag("browse_search_btn")
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onOpenSearch,
+                        ),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = "搜索",
-                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
-                        modifier = Modifier.size(22.dp),
+                        tint = Color(0xFFD6D6DC),
+                        modifier = Modifier.size(23.dp),
                     )
+                }
+
+                // Naked Filter icon placed symmetrically right of Search (matches Favorites bar!)
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .testTag("browse_filter_btn")
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { showFilterSheet = true },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FilterList,
+                        contentDescription = "筛选",
+                        tint = if (hasActiveFilter) SilkFeatheredGradients.OpticalPureWhite else Color(0xFFD6D6DC),
+                        modifier = Modifier.size(23.dp),
+                    )
+                    if (hasActiveFilter) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 8.dp, end = 8.dp)
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(SilkFeatheredGradients.OpticalPureWhite),
+                        )
+                    }
                 }
             }
 
@@ -1257,6 +1311,13 @@ fun BrowseScreen(
                 Spacer(Modifier.height(10.dp))
             }
         }
+    }
+
+    if (showMyTagsSheet) {
+        CloudMyTagsSheet(
+            controller = controller,
+            onDismiss = { showMyTagsSheet = false },
+        )
     }
 }
 

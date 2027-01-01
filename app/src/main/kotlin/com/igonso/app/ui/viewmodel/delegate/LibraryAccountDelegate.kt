@@ -2,11 +2,14 @@ package com.igonso.app.ui.viewmodel.delegate
 
 import android.content.Context
 import android.net.Uri
+import com.igonso.app.BuildConfig
+import com.igonso.app.data.AppUpdateState
 import com.igonso.app.data.CustomHostsParser
 import com.igonso.app.data.DownloadGalleryTask
 import com.igonso.app.data.IgonsoDownloadManager
 import com.igonso.app.data.IgonsoEngine
 import com.igonso.app.data.IgonsoUiPrefs
+import com.igonso.app.data.IgonsoUpdateChecker
 import com.igonso.app.data.IgonsoWebDavClient
 import com.igonso.app.data.PageBookmark
 import com.igonso.app.data.QuickSearchBookmark
@@ -118,6 +121,25 @@ internal class LibraryAccountDelegate(
     private val _webDavSyncing = MutableStateFlow(false)
     val webDavSyncing: StateFlow<Boolean> = _webDavSyncing.asStateFlow()
 
+    private var updateCheckJob: Job? = null
+    private val _updateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
+
+    fun checkAppUpdate(silent: Boolean = false) {
+        if (updateCheckJob?.isActive == true) return
+        if (!silent) {
+            _updateState.value = AppUpdateState.Checking
+        }
+        updateCheckJob = scope.launch {
+            val result = IgonsoUpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
+            if (silent && result is AppUpdateState.Error) {
+                // Silent cold-start check never shows failure prompts; keep Idle so manual check runs cleanly.
+                return@launch
+            }
+            _updateState.value = result
+        }
+    }
+
     fun setReadHistory(list: List<ReadHistoryEntry>) {
         _readHistory.value = list
     }
@@ -178,7 +200,13 @@ internal class LibraryAccountDelegate(
                 )
             }.onSuccess { page ->
                 val hasFilters = EhGalleryFilter.hasActiveFilters(prefs.onlyChinese, prefs.hideAi, prefs.blockedTags)
-                val enriched = engine.enrichGalleryTagsIfNeeded(page.items, forceEnrichTagless = hasFilters)
+                val expectedBlocked = prefs.blockedTags.count { it.isNotBlank() } + (if (prefs.hideAi) 1 else 0)
+                val requireComplete = expectedBlocked > 0 && excluded.size < expectedBlocked
+                val enriched = engine.enrichGalleryTagsIfNeeded(
+                    items = page.items,
+                    forceEnrichTagless = hasFilters,
+                    requireCompleteTags = requireComplete,
+                )
                 val filtered = EhGalleryFilter.filterGalleries(
                     items = enriched,
                     onlyChinese = prefs.onlyChinese,
@@ -195,6 +223,9 @@ internal class LibraryAccountDelegate(
                         hasLoadedOnce = true,
                         error = "",
                     )
+                }
+                if (filtered.isNotEmpty()) {
+                    engine.prewarmCoverUrls(filtered.map { it.coverUrl })
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
@@ -234,7 +265,13 @@ internal class LibraryAccountDelegate(
                 )
             }.onSuccess { page ->
                 val hasFilters = EhGalleryFilter.hasActiveFilters(prefs.onlyChinese, prefs.hideAi, prefs.blockedTags)
-                val enriched = engine.enrichGalleryTagsIfNeeded(page.items, forceEnrichTagless = hasFilters)
+                val expectedBlocked = prefs.blockedTags.count { it.isNotBlank() } + (if (prefs.hideAi) 1 else 0)
+                val requireComplete = expectedBlocked > 0 && excluded.size < expectedBlocked
+                val enriched = engine.enrichGalleryTagsIfNeeded(
+                    items = page.items,
+                    forceEnrichTagless = hasFilters,
+                    requireCompleteTags = requireComplete,
+                )
                 val filtered = EhGalleryFilter.filterGalleries(
                     items = enriched,
                     onlyChinese = prefs.onlyChinese,
@@ -579,6 +616,9 @@ internal class LibraryAccountDelegate(
                             nextCursor = page.nextCursor,
                             isLoading = false,
                         )
+                    }
+                    if (page.items.isNotEmpty()) {
+                        engine.prewarmCoverUrls(page.items.map { it.coverUrl })
                     }
                 }
                 .onFailure { err ->

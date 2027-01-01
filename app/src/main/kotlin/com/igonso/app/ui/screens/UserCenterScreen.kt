@@ -1,6 +1,7 @@
 package com.igonso.app.ui.screens
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Bookmark
-import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.FilterAlt
@@ -35,16 +35,15 @@ import androidx.compose.material.icons.rounded.Leaderboard
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -58,18 +57,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.igonso.app.BuildConfig
 import com.igonso.app.ui.components.HitonseeBottomSheet
 import com.igonso.app.ui.components.HitonseeDivider
 import com.igonso.app.ui.components.HitonseeSectionCard
+import com.igonso.app.ui.interaction.SilkFeatheredGradients
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
 import com.igonso.eh.model.EhSite
@@ -100,6 +100,7 @@ fun UserCenterScreen(
     onOpenHistory: () -> Unit,
     onOpenCommunityToplist: () -> Unit = {},
     onOpenContentFilter: () -> Unit,
+    statusBarInset: Dp = 0.dp,
     bottomPaddingDp: Int = 78,
 ) {
     val lab by controller.lab.collectAsState()
@@ -134,45 +135,41 @@ fun UserCenterScreen(
     }
 
     val bgColor = MaterialTheme.colorScheme.background
-    val topFeather = remember(bgColor) {
-        Brush.verticalGradient(
-            0.0f to bgColor,
-            0.84f to bgColor.copy(alpha = 0.94f),
-            1.0f to Color.Transparent,
-        )
-    }
+    val topFeather = remember(bgColor) { SilkFeatheredGradients.topSilkFeather(bgColor) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(bgColor),
     ) {
-        // Pure-black feathered 54dp top bar: Left "我的" + Right naked Gear icon
+        // 1:1 Hitonsee Pure-black feathered 56dp top bar: Left "我的" + Right large 48dp/28dp Gear icon
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(54.dp)
+                .height(statusBarInset + 56.dp)
                 .background(topFeather)
-                .padding(start = 16.dp, end = 6.dp),
+                .padding(top = statusBarInset, start = 16.dp, end = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
                 text = "我的",
-                color = OledColors.TextPrimary,
+                color = MaterialTheme.colorScheme.onSurface,
                 fontSize = 19.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = (-0.3).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             IconButton(
                 onClick = onOpenSettings,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Settings,
                     contentDescription = "设置",
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
-                    modifier = Modifier.size(22.dp),
+                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.94f),
+                    modifier = Modifier.size(28.dp),
                 )
             }
         }
@@ -181,108 +178,123 @@ fun UserCenterScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(scrollState)
-                .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = bottomPaddingDp.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = (16 + bottomPaddingDp).dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // 1. Account Card (Hitonsee flat surfaceContainerLow, 14dp radius, zero border)
+            // 1. 1:1 Hitonsee Account Card (64dp avatar, titleLarge 22sp Bold, 16dp padding, 12dp radius)
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .clickable { onOpenLogin() },
             ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                if (lab.authCookie.isLoggedIn) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(44.dp)
+                                .size(64.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (lab.authCookie.isLoggedIn) MaterialTheme.colorScheme.primaryContainer
-                                    else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                ),
+                                .background(MaterialTheme.colorScheme.primaryContainer),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 Icons.Rounded.Person,
                                 contentDescription = null,
-                                tint = if (lab.authCookie.isLoggedIn) MaterialTheme.colorScheme.primary else OledColors.TextSecondary,
-                                modifier = Modifier.size(23.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(32.dp),
                             )
                         }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
-                                    text = if (lab.authCookie.isLoggedIn) "UID ${lab.authCookie.memberId}" else "登录 E-Hentai 账号",
-                                    color = OledColors.TextPrimary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 15.5.sp,
+                                    text = "UID ${lab.authCookie.memberId}",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
-                                if (lab.authCookie.hasExAccess) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(OledColors.Success.copy(alpha = 0.18f))
-                                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                                    ) {
-                                        Text("EX", color = OledColors.Success, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                    }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (lab.authCookie.hasExAccess) {
+                                        OledColors.Success.copy(alpha = 0.18f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (lab.authCookie.hasExAccess) "EX 里站" else "表站",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (lab.authCookie.hasExAccess) {
+                                            OledColors.Success
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+                                        },
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
                                 }
                             }
-                            Text(
-                                text = when {
-                                    lab.authCookie.hasExAccess -> "表站 + ExHentai 里站已解锁"
-                                    lab.authCookie.isLoggedIn -> "表站账号已登录 · 点击管理凭据"
-                                    else -> "同步 10 大云端收藏夹、配额查询与里站访问"
-                                },
-                                color = OledColors.TextSecondary,
-                                fontSize = 12.sp,
-                            )
-                        }
-                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = OledColors.TextMuted)
-                    }
-
-                    // Live Image Limits Gauge (only when logged in)
-                    if (lab.authCookie.isLoggedIn) {
-                        lab.imageLimits?.let { limits ->
-                            val ratio = if (limits.maximum > 0) (limits.current.toFloat() / limits.maximum).coerceIn(0f, 1f) else 0f
-                            val barColor = if (limits.isLowQuota) OledColors.Danger else MaterialTheme.colorScheme.primary
-                            HitonseeDivider()
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val limits = lab.imageLimits
+                            if (limits != null) {
+                                val ratio = if (limits.maximum > 0) {
+                                    (limits.current.toFloat() / limits.maximum).coerceIn(0f, 1f)
+                                } else 0f
+                                val barColor = if (limits.isLowQuota) OledColors.Danger else MaterialTheme.colorScheme.primary
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Text("看图配额 (Image Limits)", color = OledColors.TextSecondary, fontSize = 12.sp)
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = if (lab.authCookie.hasExAccess) "表站 + 里站已解锁" else "表站账号 · 看图配额",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
                                         Text(
-                                            "${limits.current} / ${limits.maximum}",
-                                            color = barColor,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
+                                            text = "${limits.current}/${limits.maximum}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (limits.isLowQuota) OledColors.Danger else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f),
+                                            maxLines = 1,
                                         )
                                         IconButton(
                                             onClick = { controller.fetchLiveImageLimits() },
                                             enabled = !lab.isFetchingLimits,
-                                            modifier = Modifier.size(28.dp),
+                                            modifier = Modifier.size(22.dp),
                                         ) {
                                             if (lab.isFetchingLimits) {
-                                                CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp)
+                                                CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.6.dp)
                                             } else {
-                                                Icon(Icons.Rounded.Refresh, contentDescription = "刷新配额", tint = OledColors.TextSecondary, modifier = Modifier.size(15.dp))
+                                                Icon(
+                                                    Icons.Rounded.Refresh,
+                                                    contentDescription = "刷新配额",
+                                                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.48f),
+                                                    modifier = Modifier.size(13.dp),
+                                                )
                                             }
                                         }
                                     }
@@ -290,9 +302,9 @@ fun UserCenterScreen(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(4.dp)
+                                        .height(5.dp)
                                         .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                                 ) {
                                     Box(
                                         modifier = Modifier
@@ -302,21 +314,74 @@ fun UserCenterScreen(
                                             .background(barColor),
                                     )
                                 }
+                            } else {
+                                Text(
+                                    text = if (lab.authCookie.hasExAccess) "表站 + ExHentai 里站已解锁 · 点击管理凭据" else "表站账号已登录 · 点击管理凭据",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Surface(
+                            modifier = Modifier.size(60.dp),
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Person,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(30.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "未登录",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "登录后同步收藏夹、配额与里站",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.58f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        FilledTonalButton(onClick = onOpenLogin) {
+                            Text("登录")
                         }
                     }
                 }
             }
 
-            // 2. 1:1 Hitonsee 3-Column QuickActionTile Row: 书签 / 历史 / 离线
+            // 2. 1:1 Hitonsee 3-Column QuickActionTile Row: 书签 / 历史 / 离线 (46dp tinted icon box + corner badge)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 QuickActionTile(
                     icon = Icons.Rounded.Bookmark,
                     label = "书签",
                     count = pageBookmarks.size,
+                    accentColor = MaterialTheme.colorScheme.tertiary,
                     onClick = onOpenBookmarks,
                     modifier = Modifier.weight(1f),
                 )
@@ -324,6 +389,7 @@ fun UserCenterScreen(
                     icon = Icons.Rounded.History,
                     label = "历史",
                     count = history.size,
+                    accentColor = MaterialTheme.colorScheme.secondary,
                     onClick = onOpenHistory,
                     modifier = Modifier.weight(1f),
                 )
@@ -331,6 +397,7 @@ fun UserCenterScreen(
                     icon = Icons.Rounded.DownloadDone,
                     label = "离线",
                     count = downloadTasks.size,
+                    accentColor = MaterialTheme.colorScheme.primary,
                     onClick = onOpenDownloads,
                     modifier = Modifier.weight(1f),
                 )
@@ -402,33 +469,20 @@ fun UserCenterScreen(
                 }
             }
 
-            // 4. Isolated Bottom Red Logout Group (1:1 Hitonsee UserScreen!)
+            // 4. Isolated Bottom Red Logout Group (1:1 Hitonsee left-aligned MenuItem with chevron)
             if (lab.authCookie.isLoggedIn) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { showLogoutConfirm = true },
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.Logout,
-                            contentDescription = null,
-                            tint = OledColors.Danger,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("退出登录", color = OledColors.Danger, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    }
+                    UserMenuRow(
+                        icon = Icons.AutoMirrored.Rounded.Logout,
+                        title = "退出登录",
+                        iconTint = MaterialTheme.colorScheme.error,
+                        titleColor = MaterialTheme.colorScheme.error,
+                        onClick = { showLogoutConfirm = true },
+                    )
                 }
             }
         }
@@ -541,36 +595,67 @@ private fun QuickActionTile(
     icon: ImageVector,
     label: String,
     count: Int,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val cardColor = MaterialTheme.colorScheme.surfaceContainerLow
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(14.dp),
+        color = cardColor,
         modifier = modifier
-            .height(82.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(role = Role.Button, onClick = onClick),
     ) {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
-                modifier = Modifier.size(22.dp),
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(label, color = OledColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                if (count > 0) {
-                    Text("$count", color = OledColors.TextSecondary, fontSize = 11.5.sp)
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(accentColor.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = accentColor,
+                        modifier = Modifier.size(25.dp),
+                    )
+                }
+                Text(
+                    text = label,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (count > 0) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 6.dp, end = 6.dp),
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    border = BorderStroke(1.5.dp, cardColor),
+                ) {
+                    Text(
+                        text = count.toString(),
+                        fontSize = 10.sp,
+                        lineHeight = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = accentColor,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+                    )
                 }
             }
         }
@@ -583,12 +668,14 @@ internal fun UserMenuRow(
     title: String,
     trailingText: String = "",
     trailingHighlight: Boolean = false,
+    iconTint: Color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
+    titleColor: Color = MaterialTheme.colorScheme.onSurface,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .height(56.dp)
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -596,15 +683,15 @@ internal fun UserMenuRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f),
-            modifier = Modifier.size(20.dp),
+            tint = iconTint,
+            modifier = Modifier.size(21.dp),
         )
         Spacer(Modifier.width(16.dp))
         Text(
             text = title,
-            color = OledColors.TextPrimary,
-            fontSize = 14.5.sp,
-            fontWeight = FontWeight.Normal,
+            style = MaterialTheme.typography.bodyLarge,
+            color = titleColor,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -613,18 +700,22 @@ internal fun UserMenuRow(
             Spacer(Modifier.width(8.dp))
             Text(
                 text = trailingText,
-                color = if (trailingHighlight) MaterialTheme.colorScheme.primary else OledColors.TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = if (trailingHighlight) FontWeight.SemiBold else FontWeight.Normal,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (trailingHighlight) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.50f)
+                },
+                fontWeight = if (trailingHighlight) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 165.dp).padding(end = 4.dp),
+                modifier = Modifier.widthIn(max = 165.dp).padding(end = 6.dp),
             )
         }
         Icon(
             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
             contentDescription = null,
-            tint = OledColors.TextMuted,
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.36f),
             modifier = Modifier.size(18.dp),
         )
     }

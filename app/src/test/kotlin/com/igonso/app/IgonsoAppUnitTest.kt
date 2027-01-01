@@ -277,4 +277,209 @@ class IgonsoAppUnitTest {
         )
         assertEquals("中" to true, com.igonso.app.ui.components.resolveGalleryLanguageBadge(fromTitle, compact = false))
     }
+
+    @Test
+    fun githubUpdateCheckerComparesSemanticVersionsAndParsesReleaseAssets() {
+        assertTrue(com.igonso.app.data.compareSemanticVersions("v1.0.3", "1.0.2") > 0)
+        assertTrue(com.igonso.app.data.compareSemanticVersions("v1.0.10", "1.0.2-debug") > 0)
+        assertTrue(com.igonso.app.data.compareSemanticVersions("1.1.0", "1.0.9") > 0)
+        assertEquals(0, com.igonso.app.data.compareSemanticVersions("v1.0.2", "1.0.2-debug"))
+        assertTrue(com.igonso.app.data.compareSemanticVersions("1.0.1", "1.0.2") < 0)
+
+        val json = """
+            {
+              "tag_name": "v1.0.3",
+              "name": "Igonso v1.0.3",
+              "body": "- 修复右侧滚动条卡死\n- 新增关于与更新页",
+              "html_url": "https://github.com/seethith/Igonso/releases/tag/v1.0.3",
+              "published_at": "2026-12-31T10:00:00Z",
+              "assets": [
+                {
+                  "name": "igonso_v1.0.3_debug.apk",
+                  "browser_download_url": "https://github.com/seethith/Igonso/releases/download/v1.0.3/igonso_v1.0.3_debug.apk"
+                },
+                {
+                  "name": "igonso_v1.0.3_release.apk",
+                  "browser_download_url": "https://github.com/seethith/Igonso/releases/download/v1.0.3/igonso_v1.0.3_release.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val info = com.igonso.app.data.parseGithubReleaseJson(json)
+        assertEquals("1.0.3", info.version)
+        assertEquals("v1.0.3", info.tagName)
+        assertEquals("Igonso v1.0.3", info.name)
+        assertEquals(
+            "https://github.com/seethith/Igonso/releases/download/v1.0.3/igonso_v1.0.3_release.apk",
+            info.downloadUrl,
+        )
+        assertEquals("https://github.com/seethith/Igonso/releases/tag/v1.0.3", info.htmlUrl)
+    }
+
+    @Test
+    fun routeSerializerRoundTripsAboutRoute() {
+        val routes = listOf(
+            IgonsoRoute.MainTabs,
+            IgonsoRoute.Settings,
+            IgonsoRoute.About,
+        )
+        val encoded = IgonsoRouteSerializer.encode(routes)
+        val decoded = IgonsoRouteSerializer.decode(encoded)
+        assertEquals(routes, decoded)
+    }
+
+    @Test
+    fun scrollLinkedChromeStateTracksScrollDeltaAndSettlesByHalfThreshold() {
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val chrome = com.igonso.app.ui.interaction.ScrollLinkedChromeState(scope)
+        // Scrolling down 60px over 100px travel pushes collapseFraction to 0.6f
+        chrome.onScrollDelta(availableY = -60f, travelPx = 100f, allowCollapse = true)
+        assertEquals(0.6f, chrome.collapseFraction, 0.001f)
+        // Non-animated settle past 0.45f snaps to 1f
+        chrome.settle(forceReveal = false, animate = false)
+        assertEquals(1f, chrome.collapseFraction, 0.001f)
+        // Scrolling back up 70px pulls collapseFraction to 0.3f -> settles back to 0f
+        chrome.onScrollDelta(availableY = 70f, travelPx = 100f, allowCollapse = true)
+        assertEquals(0.3f, chrome.collapseFraction, 0.001f)
+        chrome.settle(forceReveal = false, animate = false)
+        assertEquals(0f, chrome.collapseFraction, 0.001f)
+        chrome.dispose()
+    }
+
+    @Test
+    fun scrollEdgeTrackerFiresOncePerContinuousStretchAndResetsOnRelease() {
+        val tracker = com.igonso.app.ui.interaction.ScrollEdgeTracker()
+        assertFalse(tracker.collision(remaining = 10f, visible = true, userDriven = false))
+        assertTrue(tracker.collision(remaining = 10f, visible = true, userDriven = true))
+        // Repeated drag at the same edge must not re-fire
+        assertFalse(tracker.collision(remaining = 18f, visible = true, userDriven = true))
+        // After release, pulling again fires once
+        tracker.released()
+        assertTrue(tracker.collision(remaining = 10f, visible = true, userDriven = true))
+    }
+
+    @Test
+    fun opticalRadialDialBuildsOrthogonalSectorsAndHitTestsAccurately() {
+        val browse = com.igonso.app.ui.viewmodel.BrowseUiState()
+        val inner = com.igonso.app.ui.components.buildInnerModeSectors(com.igonso.app.ui.components.HomeDialMode.DISCOVER)
+        val discoverOuter = com.igonso.app.ui.components.buildOuterOptionSectors(
+            mode = com.igonso.app.ui.components.HomeDialMode.DISCOVER,
+            browseState = browse,
+            bookmarks = emptyList(),
+        )
+        val multiTagBm = com.igonso.app.data.QuickSearchBookmark(
+            id = "bm1",
+            name = "纯爱 + 黑丝 + 中文",
+            keyword = "female:stockings$",
+        )
+        val prefixedBm = com.igonso.app.data.QuickSearchBookmark(
+            id = "bm2",
+            name = "热门 · 欧美 · 无AI · 4星+",
+            tabName = com.igonso.eh.model.SearchTab.POPULAR.name,
+            categoryNames = listOf(com.igonso.eh.model.EhCategory.WESTERN.name),
+            hideAi = true,
+            minRating = 4,
+            minPages = 50,
+        )
+        val bookmarkOuter = com.igonso.app.ui.components.buildOuterOptionSectors(
+            mode = com.igonso.app.ui.components.HomeDialMode.BOOKMARKS,
+            browseState = browse,
+            bookmarks = listOf(multiTagBm, prefixedBm),
+        )
+        assertEquals(2, inner.size) // 发现 / 书签
+        assertEquals(7, discoverOuter.size) // 热门/最新/关注/昨榜/月榜/年榜/总榜
+        assertTrue(discoverOuter.any { it.shortLabel == "关注" })
+        assertTrue(discoverOuter.all { it.hudPrimary == null }) // Simple feeds never trigger right HUD
+        assertEquals("纯爱", bookmarkOuter[0].shortLabel)
+        assertEquals("黑丝+1", bookmarkOuter[0].secondaryLabel)
+        // Generic prefix "热门" is skipped on the outer wedge so similar bookmarks stay distinguishable
+        assertEquals("欧美", bookmarkOuter[1].shortLabel)
+        assertEquals("无AI+1", bookmarkOuter[1].secondaryLabel)
+        assertEquals("热门 · 欧美 · 无AI · 4星+", bookmarkOuter[1].hudPrimary)
+        assertTrue(bookmarkOuter[1].hudSecondary?.contains("50-∞P") == true)
+
+        assertEquals(
+            "关注",
+            com.igonso.app.ui.components.resolveMinimalHomeTopTitle(
+                browse.copy(tab = com.igonso.eh.model.SearchTab.WATCHED),
+            ),
+        )
+        assertEquals(
+            "仅中文 · 去AI · ≥4★",
+            com.igonso.app.ui.components.resolveMinimalHomeFilterHint(
+                browse.copy(minRating = 4),
+                effectiveOnlyChinese = true,
+                effectiveHideAi = true,
+            ),
+        )
+
+        val pivot = androidx.compose.ui.geometry.Offset(0f, 500f)
+        val hubHit = com.igonso.app.ui.components.hitTestAnnularDial(
+            pointer = androidx.compose.ui.geometry.Offset(20f, 500f),
+            pivot = pivot,
+            hubRadiusPx = 50f,
+            innerInnerR = 60f,
+            innerOuterR = 120f,
+            outerInnerR = 128f,
+            outerOuterR = 210f,
+            extraOuterSlopPx = 30f,
+            innerSectors = inner,
+            outerSectors = discoverOuter,
+        )
+        assertTrue(hubHit is com.igonso.app.ui.components.DialHitResult.Hub)
+
+        val outerHit = com.igonso.app.ui.components.hitTestAnnularDial(
+            pointer = androidx.compose.ui.geometry.Offset(170f, 500f),
+            pivot = pivot,
+            hubRadiusPx = 50f,
+            innerInnerR = 60f,
+            innerOuterR = 120f,
+            outerInnerR = 128f,
+            outerOuterR = 210f,
+            extraOuterSlopPx = 30f,
+            innerSectors = inner,
+            outerSectors = discoverOuter,
+        )
+        assertTrue(outerHit is com.igonso.app.ui.components.DialHitResult.Outer)
+    }
+
+    @Test
+    fun detailTopOnlyPullDownMotionMatchesHitonseeAndIgnoresBottomPullUp() {
+        // Bottom upward pull (negative Y) must NEVER scale or dismiss Detail
+        val bottomPull = com.igonso.app.ui.interaction.computeTopPullDetailPose(
+            offset = androidx.compose.ui.geometry.Offset(12f, -240f),
+            viewportHeightPx = 1000f,
+        )
+        assertEquals(1f, bottomPull.scale, 0.001f)
+        assertEquals(0f, bottomPull.y, 0.001f)
+        assertFalse(
+            com.igonso.app.ui.interaction.shouldDismissTopPull(
+                distanceY = -240f,
+                velocityY = -3000f,
+                viewportHeightPx = 1000f,
+                density = 3f,
+            ),
+        )
+
+        // Top downward pull (positive Y) matches Hitonsee CoverPose (scale 1.0 -> 0.70, dim 1.0 -> 0.15)
+        val midPull = com.igonso.app.ui.interaction.computeTopPullDetailPose(
+            offset = androidx.compose.ui.geometry.Offset(20f, 200f),
+            viewportHeightPx = 1000f,
+        )
+        assertEquals(0.85f, midPull.scale, 0.001f)
+        assertEquals(20f, midPull.x, 0.001f)
+        assertEquals(200f, midPull.y, 0.001f)
+        assertEquals(0.575f, midPull.dim, 0.001f)
+        assertTrue(
+            com.igonso.app.ui.interaction.shouldDismissTopPull(
+                distanceY = 190f,
+                velocityY = 0f,
+                viewportHeightPx = 1000f,
+                density = 3f,
+            ),
+        )
+        assertEquals("362 MB", com.igonso.app.ui.screens.formatCompactFileSize("362.0 MiB"))
+        assertEquals("1.2 GB", com.igonso.app.ui.screens.formatCompactFileSize("1.24 GiB"))
+        assertEquals("845 KB", com.igonso.app.ui.screens.formatCompactFileSize("845.2 KiB"))
+    }
 }

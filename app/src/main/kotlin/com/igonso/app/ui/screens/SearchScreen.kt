@@ -1,11 +1,13 @@
 package com.igonso.app.ui.screens
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -99,6 +101,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 private val GALLERY_URL_REGEX = Regex(
     "(?:https?://(?:e-hentai|exhentai)\\.org/)?g/(\\d+)/([0-9a-fA-F]{6,16})/?",
@@ -198,6 +201,7 @@ fun SearchScreen(
         showExpunged: Boolean,
     ) -> Unit,
     onImageLookupSubmitted: (sessionId: String) -> Unit = {},
+    onOpenImageSearchWorkbench: (engine: ImageSearchEngine, sessionId: String) -> Unit = { _, _ -> },
     onOpenGallery: (Long, String, String) -> Unit = { _, _, _ -> },
 ) {
     val browse by controller.browse.collectAsState()
@@ -251,6 +255,7 @@ fun SearchScreen(
 
     var imgSimilar by remember { mutableStateOf(true) }
     var imgCoversOnly by remember { mutableStateOf(false) }
+    var imgShowExpunged by remember { mutableStateOf(true) }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -272,7 +277,7 @@ fun SearchScreen(
                     fileName = prepared.second,
                     useSimilarity = imgSimilar,
                     coversOnly = imgCoversOnly,
-                    showExpunged = showExpunged,
+                    showExpunged = imgShowExpunged,
                 )
             )
             onImageLookupSubmitted(sessionId)
@@ -840,7 +845,10 @@ fun SearchScreen(
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     HitonseeTagChip(
                         label = "相似图匹配",
                         selected = imgSimilar,
@@ -851,7 +859,18 @@ fun SearchScreen(
                         selected = imgCoversOnly,
                         onClick = { imgCoversOnly = !imgCoversOnly },
                     )
+                    HitonseeTagChip(
+                        label = "含已删除画廊",
+                        selected = imgShowExpunged,
+                        onClick = { imgShowExpunged = !imgShowExpunged },
+                    )
                 }
+                Text(
+                    text = "提示：官方反查适合未裁剪的完整单页/封面；若为局部截图、汉化重压图或 Cosplay，推荐直接用下方内置多引擎识图工作台",
+                    color = OledColors.TextMuted,
+                    fontSize = 11.sp,
+                    lineHeight = 15.5.sp,
+                )
                 Button(
                     onClick = {
                         suppressAutoLock()
@@ -861,9 +880,33 @@ fun SearchScreen(
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth().height(44.dp),
                 ) {
-                    Text("选择图片并反查", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("选择图片并官方反查", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
-                Spacer(Modifier.height(8.dp))
+                HitonseeDivider()
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "内置多引擎识图工作台（站内无缝切换 · 自动拦截 E 站画廊）",
+                        color = OledColors.TextSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ImageSearchEngine.entries.forEach { engine ->
+                            HitonseeTagChip(
+                                label = engine.label,
+                                selected = engine == ImageSearchEngine.SOUTUBOT,
+                                onClick = {
+                                    showImageLookupSheet = false
+                                    onOpenImageSearchWorkbench(engine, "")
+                                },
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
             }
         }
     }
@@ -889,31 +932,89 @@ fun SearchScreen(
     }
 }
 
+internal fun openExternalImageSearchUrl(
+    context: Context,
+    url: String,
+    suppressAutoLock: () -> Unit = {},
+) {
+    suppressAutoLock()
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }.onFailure {
+        Toast.makeText(context, "未找到可用的浏览器应用", Toast.LENGTH_SHORT).show()
+    }
+}
+
+internal suspend fun shareLookupImageExternally(
+    context: Context,
+    bytes: ByteArray,
+    fileName: String,
+    suppressAutoLock: () -> Unit = {},
+) {
+    val ext = when {
+        fileName.endsWith(".png", ignoreCase = true) -> "png"
+        fileName.endsWith(".webp", ignoreCase = true) -> "webp"
+        fileName.endsWith(".gif", ignoreCase = true) -> "gif"
+        else -> "jpg"
+    }
+    val mime = when (ext) {
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        else -> "image/jpeg"
+    }
+    val sharedUri = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = File(context.cacheDir, "shared_pages").apply { mkdirs() }
+            val outFile = File(dir, "lookup_share.$ext")
+            outFile.writeBytes(bytes)
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+        }.getOrNull()
+    }
+    if (sharedUri == null) {
+        Toast.makeText(context, "准备分享图片失败", Toast.LENGTH_SHORT).show()
+        return
+    }
+    suppressAutoLock()
+    runCatching {
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, sharedUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(sendIntent, "发送图片到识图应用"))
+    }.onFailure {
+        Toast.makeText(context, "无法唤起系统分享", Toast.LENGTH_SHORT).show()
+    }
+}
+
 /**
  * Robust Android 11+ image reader & downscaler for E-Hentai Official Reverse Image Lookup:
- * - Fixes the classic `inJustDecodeBounds = true` null-return bug that rejected 100% of images
- * - Supports HEIC/HEIF/AVIF/WebP/PNG/JPEG via native `ImageDecoder` with single-pass target scaling
- * - Falls back cleanly to `BitmapFactory` stream decoding if needed, keeping memory bounded (<1600px)
+ * - Preserves untouched original bytes for JPEG/PNG/WebP/GIF up to 5 MB & 4096px so exact SHA-1
+ *   (`f_shash`) matches are NEVER broken by unnecessary re-compression!
+ * - Transcodes HEIC/HEIF/AVIF or oversized files cleanly via native `ImageDecoder` / `BitmapFactory`.
  */
 internal fun prepareLookupImageBytes(context: Context, uri: Uri): Pair<ByteArray, String>? = runCatching {
     val resolver = context.contentResolver
     val mime = resolver.getType(uri).orEmpty().lowercase()
 
-    // Fast path: if original file is already a compact JPEG/PNG/WebP (<= 1.5MB and <= 1600px), send raw bytes
+    // Fast path: preserve raw original bytes (<= 5 MB and <= 4096px) so SHA-1 exact hash stays intact
     val rawFileSize = runCatching {
         resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
     }.getOrDefault(-1L)
 
-    if (rawFileSize in 1L..1_500_000L && (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp")) {
+    val isNativeEhFormat = mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" || mime == "image/gif"
+    if (rawFileSize in 1L..5_000_000L && isNativeEhFormat) {
         val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
         if (rawBytes != null && rawBytes.isNotEmpty()) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
             val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
-            if (bounds.outWidth > 0 && bounds.outHeight > 0 && maxSide <= 1600) {
+            if (bounds.outWidth > 0 && bounds.outHeight > 0 && maxSide <= 4096) {
                 val ext = when (mime) {
                     "image/png" -> "png"
                     "image/webp" -> "webp"
+                    "image/gif" -> "gif"
                     else -> "jpg"
                 }
                 return@runCatching rawBytes to "lookup.$ext"
@@ -929,8 +1030,8 @@ internal fun prepareLookupImageBytes(context: Context, uri: Uri): Pair<ByteArray
             val w = info.size.width
             val h = info.size.height
             val maxSide = maxOf(w, h)
-            if (maxSide > 1600) {
-                val ratio = 1600f / maxSide.toFloat()
+            if (maxSide > 2048) {
+                val ratio = 2048f / maxSide.toFloat()
                 decoder.setTargetSize(
                     (w * ratio).toInt().coerceAtLeast(1),
                     (h * ratio).toInt().coerceAtLeast(1),
@@ -948,14 +1049,14 @@ internal fun prepareLookupImageBytes(context: Context, uri: Uri): Pair<ByteArray
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
         val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
         var sample = 1
-        while (maxSide / sample > 1600) sample *= 2
+        while (maxSide / sample > 2048) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@runCatching null
     }
 
     try {
         val out = ByteArrayOutputStream()
-        if (!bmp.compress(Bitmap.CompressFormat.JPEG, 86, out)) return@runCatching null
+        if (!bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)) return@runCatching null
         val resultBytes = out.toByteArray()
         if (resultBytes.isEmpty()) return@runCatching null
         resultBytes to "lookup.jpg"

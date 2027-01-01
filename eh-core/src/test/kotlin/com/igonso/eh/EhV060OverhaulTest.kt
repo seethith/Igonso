@@ -46,11 +46,14 @@ import java.util.concurrent.atomic.AtomicInteger
 class EhV060OverhaulTest {
 
     @Test
-    fun `upld hosts are excluded from builtin frontend pool and SNI-less direct`() {
-        assertNull(EhBuiltinHosts.ipsFor("upld.e-hentai.org"))
-        assertNull(EhBuiltinHosts.ipsFor("upld.exhentai.org"))
-        assertFalse(EhBuiltinHosts.supportsSniLessDirect("upld.e-hentai.org"))
-        assertFalse(EhBuiltinHosts.supportsSniLessDirect("upld.exhentai.org"))
+    fun `upld hosts use dedicated direct IP pools and support SNI-less direct TLS`() {
+        val ehUpldIps = EhBuiltinHosts.ipsFor("upld.e-hentai.org").orEmpty()
+        val exUpldIps = EhBuiltinHosts.ipsFor("upld.exhentai.org").orEmpty()
+        assertTrue("upld.e-hentai.org must have dedicated LeaseWeb upload IPs", ehUpldIps.isNotEmpty())
+        assertTrue("upld.e-hentai.org must not use Cloudflare frontend IPs", "172.66.140.62" !in ehUpldIps)
+        assertTrue("upld.exhentai.org must use ExHentai origin IPs", exUpldIps.isNotEmpty())
+        assertTrue(EhBuiltinHosts.supportsSniLessDirect("upld.e-hentai.org"))
+        assertTrue(EhBuiltinHosts.supportsSniLessDirect("upld.exhentai.org"))
         assertNotNull(EhBuiltinHosts.ipsFor("e-hentai.org"))
         assertTrue(EhBuiltinHosts.supportsSniLessDirect("exhentai.org"))
 
@@ -467,5 +470,103 @@ class EhV060OverhaulTest {
         assertTrue("Expected inline_set=fs_p in $favSortUrl", favSortUrl.contains("inline_set=fs_p"))
         assertTrue("Expected favcat=2 in $favSortUrl", favSortUrl.contains("favcat=2"))
         assertTrue("Expected f_search=touhou in $favSortUrl", favSortUrl.contains("f_search=touhou"))
+    }
+
+    @Test
+    fun `searchByImage handles two-stage 302 redirect, pagination, and empty f_shash rejection`() = runTest {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.target
+                return when {
+                    path.startsWith("/image_lookup.php") && request.bodySize == 1L -> {
+                        MockResponse(
+                            code = 302,
+                            headers = okhttp3.Headers.headersOf(
+                                "Location",
+                                "/?f_shash=&fs_from=",
+                            ),
+                        )
+                    }
+                    path.startsWith("/image_lookup.php") -> {
+                        MockResponse(
+                            code = 302,
+                            headers = okhttp3.Headers.headersOf(
+                                "Location",
+                                "/?f_shash=abcdef0123456789&fs_from=lookup.jpg&fs_similar=on&fs_exp=on",
+                            ),
+                        )
+                    }
+                    path.contains("f_shash=abcdef0123456789") && path.contains("next=1001") -> {
+                        MockResponse(
+                            code = 200,
+                            body = """
+                                <html><body>
+                                <table class="itg"><tr>
+                                  <td class="gl3c"><a href="https://e-hentai.org/g/2002/bbbb2222/"><div class="glink">Page Two Match</div></a></td>
+                                </tr></table>
+                                </body></html>
+                            """.trimIndent(),
+                        )
+                    }
+                    path.contains("f_shash=abcdef0123456789") -> {
+                        MockResponse(
+                            code = 200,
+                            body = """
+                                <html><body>
+                                <table class="itg"><tr>
+                                  <td class="gl3c"><a href="https://e-hentai.org/g/1001/aaaa1111/"><div class="glink">Page One Match</div></a></td>
+                                </tr></table>
+                                <a id="unext" href="https://e-hentai.org/?f_shash=abcdef0123456789&next=1001">Next &gt;</a>
+                                </body></html>
+                            """.trimIndent(),
+                        )
+                    }
+                    else -> MockResponse(code = 404, body = "not found")
+                }
+            }
+        }
+        server.start()
+        val baseUrl = server.url("").toString().trimEnd('/')
+        val transport = EhDualChannelTransport(
+            initialConfig = EhNetworkConfig(baseUrlOverride = baseUrl, sniBypassEnabled = false),
+            cookieJar = EhCookieJar(),
+        )
+        try {
+            val api = EhApiClient(transport)
+            val page1 = api.searchByImage(
+                imageBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()),
+                fileName = "lookup.jpg",
+                useSimilarity = true,
+                showExpunged = true,
+            )
+            assertEquals(1, page1.items.size)
+            assertEquals(1001L, page1.items.first().gid)
+            assertEquals("1001", page1.nextCursor)
+            val resolvedUrl = page1.resolvedLookupUrl
+            assertNotNull(resolvedUrl)
+            assertTrue(resolvedUrl!!.contains("f_shash=abcdef0123456789"))
+
+            val page2 = api.fetchGalleryListByUrl(resolvedUrl, nextCursor = page1.nextCursor)
+            assertEquals(1, page2.items.size)
+            assertEquals(2002L, page2.items.first().gid)
+
+            // Verify empty f_shash redirect produces a clear actionable error instead of silent 0 results
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = MockResponse(
+                    code = 302,
+                    headers = okhttp3.Headers.headersOf("Location", "/?f_shash=&fs_from="),
+                )
+            }
+            try {
+                api.searchByImage(imageBytes = byteArrayOf(1, 2, 3), fileName = "bad.jpg")
+                fail("Expected EhException for empty f_shash redirect")
+            } catch (e: EhException) {
+                assertTrue(e.message.orEmpty().contains("未能识别"))
+            }
+        } finally {
+            transport.close()
+            server.close()
+        }
     }
 }

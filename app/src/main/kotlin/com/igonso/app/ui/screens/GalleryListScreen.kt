@@ -34,16 +34,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FilterList
-import androidx.compose.material.icons.rounded.LibraryBooks
+import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -77,14 +79,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.igonso.app.LocalSuppressAutoLock
 import com.igonso.app.data.DownloadStatus
 import com.igonso.app.data.QuickSearchBookmark
 import com.igonso.app.ui.components.HitonseeBottomSheet
 import com.igonso.app.ui.components.HitonseeDivider
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import com.igonso.app.ui.components.HitonseeLazyGridFastScrollOverlay
-import com.igonso.app.ui.components.rememberSubpixelGridScroll
-import com.igonso.app.ui.components.subpixelGridItem
+import androidx.compose.runtime.CompositionLocalProvider
+import com.igonso.app.ui.interaction.LocalGridScrolling
 import com.igonso.app.ui.components.HitonseePullToRefreshBox
 import com.igonso.app.ui.components.HitonseeSectionCard
 import com.igonso.app.ui.components.HitonseeTagChip
@@ -138,6 +141,8 @@ class GalleryListSessionState(
     var error by mutableStateOf("")
     var loadMoreError by mutableStateOf("")
     var hasLoadedOnce by mutableStateOf(false)
+    var resolvedLookupUrl by mutableStateOf<String?>(null)
+    var lookupShowExpungedOverride by mutableStateOf<Boolean?>(null)
 
     var selectedCategories by mutableStateOf(initialCategories)
     var minRating by mutableIntStateOf(initialMinRating)
@@ -198,6 +203,10 @@ object GalleryListSessionRegistry {
         states.remove(key)
         if (imageLookupSessionId.isNotBlank()) imageLookups.remove(imageLookupSessionId)
     }
+
+    fun removeImageLookup(imageLookupSessionId: String) {
+        if (imageLookupSessionId.isNotBlank()) imageLookups.remove(imageLookupSessionId)
+    }
 }
 
 /**
@@ -236,6 +245,7 @@ fun GalleryListScreen(
     ) -> Unit,
     onOpenBookmark: (QuickSearchBookmark) -> Unit,
     onEditBookmark: (QuickSearchBookmark) -> Unit,
+    onOpenImageSearchWorkbench: (engine: ImageSearchEngine, sessionId: String) -> Unit = { _, _ -> },
     onOpenLogin: () -> Unit,
 ) {
     val session = remember(sessionKey) {
@@ -259,6 +269,7 @@ fun GalleryListScreen(
     val downloadTasks by controller.downloadTasks.collectAsState()
     val quickSearchBookmarks by controller.quickSearchBookmarks.collectAsState()
     val context = LocalContext.current
+    val suppressAutoLock = LocalSuppressAutoLock.current
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     val resolvedCols = rememberGalleryGridColumns(uiPrefs.gridColumnsSearch)
@@ -328,7 +339,7 @@ fun GalleryListScreen(
                         fileName = payload.fileName,
                         useSimilarity = payload.useSimilarity,
                         coversOnly = payload.coversOnly,
-                        showExpunged = payload.showExpunged,
+                        showExpunged = session.lookupShowExpungedOverride ?: payload.showExpunged,
                     )
                 } else {
                     controller.engine.apiClient.fetchGalleryList(buildQuery(nextCursor = null))
@@ -337,7 +348,18 @@ fun GalleryListScreen(
                     page.items
                 } else {
                     val hasFilters = EhGalleryFilter.hasActiveFilters(effectiveOnlyChinese, effectiveHideAi, uiPrefs.blockedTags)
-                    val enriched = controller.engine.enrichGalleryTagsIfNeeded(page.items, forceEnrichTagless = hasFilters)
+                    val serverTokens = EhGalleryFilter.toServerExclusionTokens(
+                        blockedTags = uiPrefs.blockedTags,
+                        hideAi = effectiveHideAi,
+                        translator = controller.engine.tagTranslator,
+                    )
+                    val expectedBlocked = uiPrefs.blockedTags.count { it.isNotBlank() } + (if (effectiveHideAi) 1 else 0)
+                    val requireComplete = expectedBlocked > 0 && serverTokens.size < expectedBlocked
+                    val enriched = controller.engine.enrichGalleryTagsIfNeeded(
+                        items = page.items,
+                        forceEnrichTagless = hasFilters,
+                        requireCompleteTags = requireComplete,
+                    )
                     EhGalleryFilter.filterGalleries(
                         items = enriched,
                         onlyChinese = effectiveOnlyChinese,
@@ -348,8 +370,14 @@ fun GalleryListScreen(
                 }
                 session.items = filtered
                 session.nextCursor = page.nextCursor
+                if (isImageLookup) {
+                    session.resolvedLookupUrl = page.resolvedLookupUrl
+                }
                 session.isEmptyResult = filtered.isEmpty()
                 session.hasLoadedOnce = true
+                if (filtered.isNotEmpty()) {
+                    controller.engine.prewarmCoverUrls(filtered.map { it.coverUrl })
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
@@ -363,21 +391,42 @@ fun GalleryListScreen(
 
     fun loadMore() {
         val cursor = session.nextCursor ?: return
-        if (session.isLoading || session.isLoadingMore || isImageLookup) return
+        if (session.isLoading || session.isLoadingMore) return
+        val lookupBaseUrl = session.resolvedLookupUrl
+        if (isImageLookup && lookupBaseUrl.isNullOrBlank()) return
         scope.launch {
             session.isLoadingMore = true
             session.loadMoreError = ""
             try {
-                val page = controller.engine.apiClient.fetchGalleryList(buildQuery(nextCursor = cursor))
-                val hasFilters = EhGalleryFilter.hasActiveFilters(effectiveOnlyChinese, effectiveHideAi, uiPrefs.blockedTags)
-                val enriched = controller.engine.enrichGalleryTagsIfNeeded(page.items, forceEnrichTagless = hasFilters)
-                val filtered = EhGalleryFilter.filterGalleries(
-                    items = enriched,
-                    onlyChinese = effectiveOnlyChinese,
-                    hideAi = effectiveHideAi,
-                    blockedTags = uiPrefs.blockedTags,
-                    translator = controller.engine.tagTranslator,
-                )
+                val page = if (isImageLookup && !lookupBaseUrl.isNullOrBlank()) {
+                    controller.engine.apiClient.fetchGalleryListByUrl(lookupBaseUrl, nextCursor = cursor)
+                } else {
+                    controller.engine.apiClient.fetchGalleryList(buildQuery(nextCursor = cursor))
+                }
+                val filtered = if (isImageLookup) {
+                    page.items
+                } else {
+                    val hasFilters = EhGalleryFilter.hasActiveFilters(effectiveOnlyChinese, effectiveHideAi, uiPrefs.blockedTags)
+                    val serverTokens = EhGalleryFilter.toServerExclusionTokens(
+                        blockedTags = uiPrefs.blockedTags,
+                        hideAi = effectiveHideAi,
+                        translator = controller.engine.tagTranslator,
+                    )
+                    val expectedBlocked = uiPrefs.blockedTags.count { it.isNotBlank() } + (if (effectiveHideAi) 1 else 0)
+                    val requireComplete = expectedBlocked > 0 && serverTokens.size < expectedBlocked
+                    val enriched = controller.engine.enrichGalleryTagsIfNeeded(
+                        items = page.items,
+                        forceEnrichTagless = hasFilters,
+                        requireCompleteTags = requireComplete,
+                    )
+                    EhGalleryFilter.filterGalleries(
+                        items = enriched,
+                        onlyChinese = effectiveOnlyChinese,
+                        hideAi = effectiveHideAi,
+                        blockedTags = uiPrefs.blockedTags,
+                        translator = controller.engine.tagTranslator,
+                    )
+                }
                 val seen = session.items.mapTo(HashSet()) { it.gid }
                 session.items = session.items + filtered.filter { it.gid !in seen }
                 session.nextCursor = page.nextCursor
@@ -481,13 +530,25 @@ fun GalleryListScreen(
                         modifier = Modifier.size(40.dp),
                     ) {
                         Icon(
-                            Icons.Rounded.LibraryBooks,
+                            Icons.AutoMirrored.Rounded.LibraryBooks,
                             contentDescription = "书签栏",
                             tint = if (quickSearchBookmarks.isNotEmpty()) {
                                 MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
                             } else {
                                 MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f)
                             },
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = { onOpenImageSearchWorkbench(ImageSearchEngine.SOUTUBOT, imageLookupSessionId) },
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.ImageSearch,
+                            contentDescription = "用多引擎识图工作台继续反查",
+                            tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -518,73 +579,148 @@ fun GalleryListScreen(
                     IgonsoGallerySkeletonGrid(columns = cols, bottomPaddingDp = 24)
                 }
                 session.error.isNotBlank() && session.items.isEmpty() -> {
+                    val lookupPayload = remember(imageLookupSessionId) {
+                        if (isImageLookup) GalleryListSessionRegistry.getImageLookup(imageLookupSessionId) else null
+                    }
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CleanEmptyBlock(
                             icon = Icons.Rounded.WarningAmber,
-                            title = "列表加载失败",
+                            title = if (isImageLookup) "官方以图搜本失败" else "列表加载失败",
                             subtitle = session.error,
                             iconTint = OledColors.Danger,
                         ) {
-                            Button(onClick = { loadFirstPage() }, shape = RoundedCornerShape(10.dp)) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("重试")
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Button(onClick = { loadFirstPage() }, shape = RoundedCornerShape(10.dp)) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("重试")
+                                }
+                                if (isImageLookup) {
+                                    WorkbenchImageLookupActionRow(
+                                        onOpenEngine = { engine ->
+                                            onOpenImageSearchWorkbench(engine, imageLookupSessionId)
+                                        },
+                                        onShareImage = lookupPayload?.let { payload ->
+                                            {
+                                                scope.launch {
+                                                    shareLookupImageExternally(
+                                                        context = context,
+                                                        bytes = payload.bytes,
+                                                        fileName = payload.fileName,
+                                                        suppressAutoLock = suppressAutoLock,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
                 }
                 session.isEmptyResult && session.items.isEmpty() -> {
+                    val lookupPayload = remember(imageLookupSessionId) {
+                        if (isImageLookup) GalleryListSessionRegistry.getImageLookup(imageLookupSessionId) else null
+                    }
+                    val effectiveExpunged = session.lookupShowExpungedOverride ?: (lookupPayload?.showExpunged ?: false)
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CleanEmptyBlock(
                             icon = Icons.Rounded.SearchOff,
                             title = if (isImageLookup) "未找到匹配的原画廊" else "没有找到符合条件的画廊",
-                            subtitle = if (isImageLookup) "可尝试勾选「相似图匹配」或更换更清晰的画面重试" else "可尝试调整筛选条件或换个标签",
+                            subtitle = if (isImageLookup) {
+                                "官方反查对局部裁剪截图、重压水印图或表/里站差异较敏感；点击下方引擎将直接打开内置识图工作台并自动带入当前图片"
+                            } else {
+                                "可尝试调整筛选条件或换个标签"
+                            },
                         ) {
-                            OutlinedButton(onClick = { loadFirstPage() }, shape = RoundedCornerShape(10.dp)) {
-                                Text("刷新重试")
+                            if (isImageLookup) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    if (!effectiveExpunged) {
+                                        Button(
+                                            onClick = {
+                                                session.lookupShowExpungedOverride = true
+                                                loadFirstPage(clearExisting = true)
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                        ) {
+                                            Text("包含已删除画廊重试")
+                                        }
+                                    } else {
+                                        OutlinedButton(onClick = { loadFirstPage() }, shape = RoundedCornerShape(10.dp)) {
+                                            Text("刷新重试")
+                                        }
+                                    }
+                                    WorkbenchImageLookupActionRow(
+                                        onOpenEngine = { engine ->
+                                            onOpenImageSearchWorkbench(engine, imageLookupSessionId)
+                                        },
+                                        onShareImage = lookupPayload?.let { payload ->
+                                            {
+                                                scope.launch {
+                                                    shareLookupImageExternally(
+                                                        context = context,
+                                                        bytes = payload.bytes,
+                                                        fileName = payload.fileName,
+                                                        suppressAutoLock = suppressAutoLock,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(onClick = { loadFirstPage() }, shape = RoundedCornerShape(10.dp)) {
+                                    Text("刷新重试")
+                                }
                             }
                         }
                     }
                 }
                 else -> {
-                    val listSubpixel = rememberSubpixelGridScroll(gridState, cols)
-                    LazyVerticalGrid(
-                        state = gridState,
-                        columns = GridCells.Fixed(cols),
-                        contentPadding = PaddingValues(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .nestedScroll(listSubpixel),
-                    ) {
-                        items(session.items, key = { it.gid }) { gallery ->
-                            IgonsoGalleryCard(
-                                engine = controller.engine,
-                                summary = gallery,
-                                progressPage = progressByGid[gallery.gid],
-                                isDownloaded = gallery.gid in downloadedGids,
-                                onClick = { onOpenDetail(gallery.gid, gallery.token, gallery.coverUrl) },
-                                onLongClick = { longPressedGallery = gallery },
-                                modifier = Modifier.subpixelGridItem(listSubpixel),
-                            )
-                        }
-                        if (session.isLoadingMore) {
-                            item(span = { GridItemSpan(cols) }) {
-                                Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
-                                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                                }
+                    val isGridScrolling = remember(gridState) { { gridState.isScrollInProgress } }
+                    CompositionLocalProvider(LocalGridScrolling provides isGridScrolling) {
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(cols),
+                            contentPadding = PaddingValues(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(session.items, key = { it.gid }, contentType = { "gallery_card" }) { gallery ->
+                                IgonsoGalleryCard(
+                                    engine = controller.engine,
+                                    summary = gallery,
+                                    progressPage = progressByGid[gallery.gid],
+                                    isDownloaded = gallery.gid in downloadedGids,
+                                    columns = cols,
+                                    onClick = { onOpenDetail(gallery.gid, gallery.token, gallery.coverUrl) },
+                                    onLongClick = { longPressedGallery = gallery },
+                                )
                             }
-                        } else if (session.loadMoreError.isNotBlank()) {
-                            item(span = { GridItemSpan(cols) }) {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text("加载更多失败：${session.loadMoreError}", color = OledColors.Danger, fontSize = 11.sp)
-                                    OutlinedButton(onClick = { loadMore() }, shape = RoundedCornerShape(10.dp)) {
-                                        Text("重试下一页", fontSize = 12.sp)
+                            if (session.isLoadingMore) {
+                                item(span = { GridItemSpan(cols) }) {
+                                    Box(Modifier.fillMaxWidth().padding(vertical = 18.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                                    }
+                                }
+                            } else if (session.loadMoreError.isNotBlank()) {
+                                item(span = { GridItemSpan(cols) }) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text("加载更多失败：${session.loadMoreError}", color = OledColors.Danger, fontSize = 11.sp)
+                                        OutlinedButton(onClick = { loadMore() }, shape = RoundedCornerShape(10.dp)) {
+                                            Text("重试下一页", fontSize = 12.sp)
+                                        }
                                     }
                                 }
                             }
@@ -886,5 +1022,51 @@ fun GalleryListScreen(
             onSelectBookmark = onOpenBookmark,
             onEditBookmark = onEditBookmark,
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkbenchImageLookupActionRow(
+    onOpenEngine: (ImageSearchEngine) -> Unit,
+    onShareImage: (() -> Unit)?,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "内置多引擎识图工作台（自动带图）",
+            color = OledColors.TextMuted,
+            fontSize = 11.5.sp,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                ImageSearchEngine.SOUTUBOT,
+                ImageSearchEngine.SAUCENAO,
+                ImageSearchEngine.YANDEX,
+                ImageSearchEngine.ASCII2D,
+            ).forEach { engine ->
+                HitonseeTagChip(
+                    label = engine.label,
+                    selected = engine == ImageSearchEngine.SOUTUBOT,
+                    onClick = { onOpenEngine(engine) },
+                )
+            }
+            if (onShareImage != null) {
+                OutlinedButton(
+                    onClick = onShareImage,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("分享给其他应用", fontSize = 12.sp)
+                }
+            }
+        }
     }
 }

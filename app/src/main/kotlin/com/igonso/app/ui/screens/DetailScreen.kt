@@ -6,8 +6,14 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.view.HapticFeedbackConstants
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -16,6 +22,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +44,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -65,9 +74,11 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
@@ -80,6 +91,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -91,7 +104,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -101,25 +116,45 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.igonso.app.LocalRequestNotificationPermission
@@ -133,14 +168,28 @@ import com.igonso.app.ui.components.igonsoTextFieldColors
 import com.igonso.app.ui.components.rememberCoverAmbientPalette
 import com.igonso.app.ui.components.rememberFavoritePulse
 import com.igonso.app.ui.components.rememberPreviewGridColumns
+import com.igonso.app.ui.interaction.DetailCoverOrigin
+import com.igonso.app.ui.interaction.DetailDragPose
+import com.igonso.app.ui.interaction.HitonseeCoverMotion
+import com.igonso.app.ui.interaction.SilkFeatheredGradients
+import com.igonso.app.ui.interaction.computeTopPullDetailPose
+import com.igonso.app.ui.interaction.lerpRect
+import com.igonso.app.ui.interaction.motionEnabled
+import com.igonso.app.ui.interaction.shouldDismissTopPull
 import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
 import com.igonso.eh.model.FavoriteFolder
 import com.igonso.eh.model.GalleryDetail
 import com.igonso.eh.tags.EhCommentFilter
 import com.igonso.eh.tags.EhGalleryFilter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private data class TagWikiInspectTarget(
@@ -150,6 +199,131 @@ private data class TagWikiInspectTarget(
     val intro: String,
     val queryToken: String,
 )
+
+/**
+ * Spreads direct children evenly from top to bottom across the available height (matching SpaceBetween),
+ * while guaranteeing a minimum 4dp gap if large accessibility font scales exceed the cover height.
+ */
+private val EvenSpreadWithMinGap = object : Arrangement.Vertical {
+    override val spacing = 4.dp
+    override fun Density.arrange(totalSize: Int, sizes: IntArray, outPositions: IntArray) {
+        if (sizes.isEmpty()) return
+        if (sizes.size == 1) {
+            outPositions[0] = 0
+            return
+        }
+        val minGapPx = 4.dp.roundToPx()
+        val contentSum = sizes.sum()
+        val extra = (totalSize - contentSum).coerceAtLeast(minGapPx * (sizes.size - 1))
+        val step = extra.toFloat() / (sizes.size - 1)
+        var y = 0f
+        for (i in sizes.indices) {
+            outPositions[i] = y.roundToInt()
+            y += sizes[i] + step
+        }
+    }
+}
+
+/** Formats E-Hentai sizes like `"362.0 MiB"` / `"1.24 GiB"` into crisp compact `"362 MB"` / `"1.2 GB"`. */
+internal fun formatCompactFileSize(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val match = Regex("""^(\d+(?:\.\d+)?)\s*([KMGTP])i?B$""", RegexOption.IGNORE_CASE).find(trimmed)
+        ?: return trimmed
+    val num = match.groupValues[1].toDoubleOrNull() ?: return trimmed
+    val unit = match.groupValues[2].uppercase() + "B"
+    val formattedNum = when {
+        num >= 100.0 || num == num.toLong().toDouble() -> num.roundToInt().toString()
+        else -> "%.1f".format(num).removeSuffix(".0")
+    }
+    return "$formattedNum $unit"
+}
+
+/**
+ * Generates a tiny (~12 KB) pre-blurred atmospheric backdrop off the main thread so DetailScreen
+ * renders a soft ambient veil with ZERO per-frame GPU `Modifier.blur()` cost during transitions.
+ */
+private fun buildSoftBlurredBackdrop(src: Bitmap): Bitmap? {
+    if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
+    val targetW = 48
+    val targetH = ((src.height.toFloat() / src.width.toFloat()) * targetW).roundToInt().coerceIn(32, 96)
+    val readableSrc = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+        src.config == Bitmap.Config.HARDWARE
+    ) {
+        src.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+    } else {
+        src
+    }
+    return try {
+        val soft = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(soft)
+        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(readableSrc, null, android.graphics.Rect(0, 0, targetW, targetH), paint)
+        val pixels = IntArray(targetW * targetH)
+        val scratch = IntArray(targetW * targetH)
+        soft.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
+        val radius = 3
+        repeat(2) {
+            boxBlurHorizontal(pixels, scratch, targetW, targetH, radius)
+            boxBlurVertical(scratch, pixels, targetW, targetH, radius)
+        }
+        soft.setPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
+        soft
+    } catch (_: Throwable) {
+        null
+    } finally {
+        if (readableSrc !== src && !readableSrc.isRecycled) {
+            readableSrc.recycle()
+        }
+    }
+}
+
+private fun boxBlurHorizontal(src: IntArray, dst: IntArray, width: Int, height: Int, radius: Int) {
+    val div = radius * 2 + 1
+    for (y in 0 until height) {
+        val rowOffset = y * width
+        var rSum = 0
+        var gSum = 0
+        var bSum = 0
+        for (i in -radius..radius) {
+            val px = src[rowOffset + i.coerceIn(0, width - 1)]
+            rSum += (px shr 16) and 0xFF
+            gSum += (px shr 8) and 0xFF
+            bSum += px and 0xFF
+        }
+        for (x in 0 until width) {
+            dst[rowOffset + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+            val removePx = src[rowOffset + (x - radius).coerceAtLeast(0)]
+            val addPx = src[rowOffset + (x + radius + 1).coerceAtMost(width - 1)]
+            rSum += ((addPx shr 16) and 0xFF) - ((removePx shr 16) and 0xFF)
+            gSum += ((addPx shr 8) and 0xFF) - ((removePx shr 8) and 0xFF)
+            bSum += (addPx and 0xFF) - (removePx and 0xFF)
+        }
+    }
+}
+
+private fun boxBlurVertical(src: IntArray, dst: IntArray, width: Int, height: Int, radius: Int) {
+    val div = radius * 2 + 1
+    for (x in 0 until width) {
+        var rSum = 0
+        var gSum = 0
+        var bSum = 0
+        for (i in -radius..radius) {
+            val px = src[i.coerceIn(0, height - 1) * width + x]
+            rSum += (px shr 16) and 0xFF
+            gSum += (px shr 8) and 0xFF
+            bSum += px and 0xFF
+        }
+        for (y in 0 until height) {
+            dst[y * width + x] = (0xFF shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
+            val removePx = src[(y - radius).coerceAtLeast(0) * width + x]
+            val addPx = src[(y + radius + 1).coerceAtMost(height - 1) * width + x]
+            rSum += ((addPx shr 16) and 0xFF) - ((removePx shr 16) and 0xFF)
+            gSum += ((addPx shr 8) and 0xFF) - ((removePx shr 8) and 0xFF)
+            bSum += (addPx and 0xFF) - (removePx and 0xFF)
+        }
+    }
+}
 
 /**
  * Android-ICU-safe core-title extractor for "Similar Galleries":
@@ -215,6 +389,9 @@ fun DetailScreen(
     gid: Long,
     token: String,
     initialCoverUrl: String = "",
+    coverOrigin: DetailCoverOrigin? = null,
+    hasLiveUnderlyingLayer: Boolean = false,
+    onPullProgressChanged: (Float) -> Unit = {},
     onBack: () -> Unit,
     onOpenGallery: (Long, String, String) -> Unit,
     onStartRead: (GalleryDetail, Int) -> Unit,
@@ -239,6 +416,7 @@ fun DetailScreen(
     var showRatingDialog by remember(gid) { mutableStateOf(false) }
     var showTorrentsSheet by remember(gid) { mutableStateOf(false) }
     var showFullTitleDialog by remember(gid) { mutableStateOf(false) }
+    var showMoreMenu by remember(gid) { mutableStateOf(false) }
     var commentDraft by remember(gid) { mutableStateOf("") }
     var showHiddenComments by remember(gid) { mutableStateOf(false) }
     var tagWikiTarget by remember(gid) { mutableStateOf<TagWikiInspectTarget?>(null) }
@@ -282,46 +460,419 @@ fun DetailScreen(
         }
         value = controller.engine.getCachedCoverBitmap(coverUrl) ?: controller.engine.loadCoverOrSprite(coverUrl)
     }
+    val blurredBackdropBitmap by produceState<Bitmap?>(initialValue = null, key1 = backdropBitmap) {
+        val src = backdropBitmap?.takeIf { !it.isRecycled }
+        value = if (src != null) {
+            withContext(Dispatchers.Default) { buildSoftBlurredBackdrop(src) }
+        } else {
+            null
+        }
+    }
 
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     var scrolledPastHeader by remember(gid) { mutableStateOf(false) }
 
     val bgColor = MaterialTheme.colorScheme.background
-    val topBarFeather = remember(bgColor) {
-        Brush.verticalGradient(
-            0.0f to bgColor.copy(alpha = 0.96f),
-            0.78f to bgColor.copy(alpha = 0.86f),
-            1.0f to Color.Transparent,
-        )
+    val topBarFeather = remember(bgColor) { SilkFeatheredGradients.topSilkFeather(bgColor) }
+
+    // 1:1 Hitonsee CoverDetailTransition Motion Engine (phone layout):
+    // - Hero Cover Flight entrance (250ms CoverEasing) + 105ms-staggered 175ms content glide
+    // - Strictly TOP-ONLY Pull-Down dismiss (bottom pull-up is disabled so preview loading never mis-triggers!)
+    // - Dual NestedScrollConnection + pointerInput(Initial/Final) + VelocityTracker + damped horizontal follow
+    // - Unified CoverEasing exit animation for Pull-Down release, Back button & System Back (zero horizontal jump!)
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val viewConfig = LocalViewConfiguration.current
+    val config = LocalConfiguration.current
+    val motionScope = rememberCoroutineScope()
+    val isPhoneDetail = !(uiPrefs.tabletSplitLayout && config.screenWidthDp >= 600)
+    val dragBlocked = showCommentsSheet || showFavoritePicker || showRatingDialog ||
+        showTorrentsSheet || showFullTitleDialog || tagWikiTarget != null
+    val screenWidthPx = with(density) { config.screenWidthDp.dp.toPx() }.coerceAtLeast(1f)
+    val screenHeightPx = with(density) { config.screenHeightDp.dp.toPx() }.coerceAtLeast(1f)
+    val dismissThresholdPx = screenHeightPx * HitonseeCoverMotion.DismissThresholdFraction
+    val contentSlidePx = with(density) { 12.dp.toPx() }
+    val parallaxMaxPx = with(density) { 260.dp.toPx() }
+
+    var entered by rememberSaveable(gid) { mutableStateOf(false) }
+    val coverProgress = remember(gid) { Animatable(if (entered || !motionEnabled()) 1f else 0f) }
+    val contentProgress = remember(gid) { Animatable(if (entered || !motionEnabled()) 1f else 0f) }
+    var rootWindowPos by remember(gid) { mutableStateOf(Offset.Zero) }
+    var destCoverRectInRoot by remember(gid) { mutableStateOf<Rect?>(null) }
+
+    var dragPose by remember(gid) { mutableStateOf(DetailDragPose()) }
+    var isDragging by remember(gid) { mutableStateOf(false) }
+    var isExiting by remember(gid) { mutableStateOf(false) }
+    var exitStartPose by remember(gid) { mutableStateOf(DetailDragPose()) }
+    val dragState = remember(gid) {
+        object {
+            var rawOffset = Offset.Zero
+            var crossedThreshold = false
+            var touchDown = false
+            var touchHorizontal = false
+            var touchOwned = false
+            var touchTravelled = Offset.Zero
+            var settleJob: Job? = null
+        }
+    }
+
+    LaunchedEffect(gid) {
+        if (!entered) {
+            entered = true
+            if (motionEnabled()) {
+                coroutineScope {
+                    launch {
+                        coverProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(
+                                durationMillis = HitonseeCoverMotion.CoverEnterMillis,
+                                easing = HitonseeCoverMotion.CoverEasing,
+                            ),
+                        )
+                    }
+                    launch {
+                        delay(HitonseeCoverMotion.ContentDelayMillis)
+                        contentProgress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = tween(
+                                durationMillis = HitonseeCoverMotion.ContentEnterMillis,
+                                easing = HitonseeCoverMotion.CoverEasing,
+                            ),
+                        )
+                    }
+                }
+            } else {
+                coverProgress.snapTo(1f)
+                contentProgress.snapTo(1f)
+            }
+        }
+    }
+
+    fun applyTopPullOffset(nextOffset: Offset) {
+        val clamped = Offset(nextOffset.x, nextOffset.y.coerceAtLeast(0f))
+        dragState.rawOffset = clamped
+        dragPose = computeTopPullDetailPose(clamped, screenHeightPx)
+        val nowCrossed = clamped.y >= dismissThresholdPx
+        if (nowCrossed != dragState.crossedThreshold) {
+            dragState.crossedThreshold = nowCrossed
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    fun animateDragBackToRest() {
+        isDragging = false
+        dragState.rawOffset = Offset.Zero
+        dragState.crossedThreshold = false
+        val start = dragPose
+        if (start == DetailDragPose()) return
+        dragState.settleJob?.cancel()
+        dragState.settleJob = motionScope.launch {
+            if (motionEnabled()) {
+                val frac = Animatable(0f)
+                frac.animateTo(1f, spring(dampingRatio = 0.80f, stiffness = 520f)) {
+                    dragPose = start.interpolate(DetailDragPose(), value)
+                }
+            }
+            dragPose = DetailDragPose()
+        }
+    }
+
+    fun commitHitonseeExit() {
+        if (isExiting) return
+        keyboard?.hide()
+        isExiting = true
+        isDragging = false
+        dragState.crossedThreshold = false
+        dragState.settleJob?.cancel()
+        exitStartPose = dragPose
+        if (!motionEnabled()) {
+            onPullProgressChanged(0f)
+            onBack()
+            return
+        }
+        val draggedAlready = exitStartPose.scale < 0.96f
+        val fadeMs = if (draggedAlready) 52 else 110
+        motionScope.launch {
+            val startContent = contentProgress.value
+            if (startContent > 0f) {
+                contentProgress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(
+                        durationMillis = (fadeMs * startContent).roundToInt().coerceAtLeast(16),
+                        easing = LinearEasing,
+                    ),
+                )
+            }
+            val startCover = coverProgress.value
+            if (startCover > 0f) {
+                coverProgress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(
+                        durationMillis = (HitonseeCoverMotion.CoverExitMillis * startCover).roundToInt().coerceAtLeast(60),
+                        easing = HitonseeCoverMotion.CoverEasing,
+                    ),
+                )
+            }
+            onPullProgressChanged(0f)
+            onBack()
+        }
+    }
+
+    fun releaseTopPull(velocityY: Float) {
+        if (!isDragging) return
+        val distY = dragState.rawOffset.y
+        isDragging = false
+        dragState.crossedThreshold = false
+        if (!dragBlocked && shouldDismissTopPull(distY, velocityY, screenHeightPx, density.density)) {
+            commitHitonseeExit()
+        } else {
+            animateDragBackToRest()
+        }
+    }
+
+    BackHandler(enabled = !dragBlocked && !isExiting) {
+        commitHitonseeExit()
+    }
+
+    val pullDismissNestedScroll = remember(gid, isPhoneDetail, dragBlocked, dismissThresholdPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (!isPhoneDetail || !isDragging || source != NestedScrollSource.UserInput || isExiting) {
+                    return Offset.Zero
+                }
+                val nextY = (dragState.rawOffset.y + available.y).coerceAtLeast(0f)
+                if (nextY <= 0.5f && available.y < 0f) {
+                    // User pushed back up to resting top edge: cleanly hand scroll back to grid
+                    val consumedY = -dragState.rawOffset.y
+                    isDragging = false
+                    dragState.rawOffset = Offset.Zero
+                    dragState.crossedThreshold = false
+                    dragPose = DetailDragPose()
+                    return Offset(0f, consumedY)
+                }
+                applyTopPullOffset(Offset(dragState.rawOffset.x, nextY))
+                return Offset(0f, available.y)
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                // STRICT TOP-ONLY PULL DOWN: available.y MUST be strictly positive (> 0.5f)!
+                // Pulling UP at the bottom (available.y < 0) NEVER triggers dismiss.
+                if (!isPhoneDetail ||
+                    source != NestedScrollSource.UserInput ||
+                    !dragState.touchDown ||
+                    dragState.touchHorizontal ||
+                    dragBlocked ||
+                    isExiting ||
+                    available.y <= 0.5f ||
+                    dragState.touchTravelled.y <= viewConfig.touchSlop
+                ) {
+                    return Offset.Zero
+                }
+                if (!isDragging) {
+                    dragState.settleJob?.cancel()
+                    isDragging = true
+                    dragState.rawOffset = Offset.Zero
+                    dragState.crossedThreshold = false
+                }
+                dragState.touchOwned = true
+                applyTopPullOffset(Offset(dragState.rawOffset.x, dragState.rawOffset.y + available.y))
+                return Offset(0f, available.y)
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                return if (dragState.touchOwned || isDragging) Velocity(0f, available.y) else Velocity.Zero
+            }
+        }
+    }
+
+    val topPullGestureModifier = if (!isPhoneDetail) {
+        Modifier
+    } else {
+        Modifier
+            .nestedScroll(pullDismissNestedScroll)
+            .pointerInput(gid, dragBlocked, screenHeightPx) {
+                val slop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val first = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    dragState.touchDown = true
+                    dragState.touchHorizontal = false
+                    dragState.touchOwned = false
+                    dragState.touchTravelled = Offset.Zero
+                    val tracker = VelocityTracker().apply { addPosition(first.uptimeMillis, first.position) }
+                    var previous = first.position
+                    var completed = false
+                    var owned = false
+                    try {
+                        do {
+                            val initial = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = initial.changes.firstOrNull { it.id == first.id } ?: break
+                            val delta = change.position - previous
+                            previous = change.position
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                            dragState.touchTravelled = change.position - first.position
+                            if (initial.changes.count { it.pressed } > 1) {
+                                owned = owned || isDragging
+                                animateDragBackToRest()
+                                dragState.touchHorizontal = true
+                            }
+                            if (!isDragging && !dragState.touchOwned &&
+                                abs(dragState.touchTravelled.x) > slop &&
+                                abs(dragState.touchTravelled.x) > abs(dragState.touchTravelled.y)
+                            ) {
+                                dragState.touchHorizontal = true
+                            }
+                            val poseBefore = dragPose
+                            val wasDragging = isDragging
+                            val final = awaitPointerEvent(PointerEventPass.Final)
+                            if (!dragState.touchHorizontal &&
+                                !dragBlocked &&
+                                !isExiting &&
+                                change.pressed &&
+                                !change.isConsumed &&
+                                dragState.touchTravelled.y > slop &&
+                                (isDragging || dragState.touchTravelled.y > abs(dragState.touchTravelled.x))
+                            ) {
+                                if (isDragging) {
+                                    // Hitonsee damped horizontal follow so the sheet glides naturally with the thumb
+                                    if (poseBefore == dragPose) {
+                                        applyTopPullOffset(
+                                            Offset(
+                                                dragState.rawOffset.x + delta.x * 0.42f,
+                                                dragState.rawOffset.y + delta.y,
+                                            ),
+                                        )
+                                    } else if (abs(delta.x) > 0.1f) {
+                                        applyTopPullOffset(
+                                            Offset(
+                                                dragState.rawOffset.x + delta.x * 0.34f,
+                                                dragState.rawOffset.y,
+                                            ),
+                                        )
+                                    }
+                                    change.consume()
+                                    owned = true
+                                } else if (delta.y > 0f) {
+                                    // Begin top-pull from non-scrollable header / top bar directly
+                                    dragState.settleJob?.cancel()
+                                    isDragging = true
+                                    dragState.rawOffset = Offset.Zero
+                                    dragState.crossedThreshold = false
+                                    change.consume()
+                                    owned = true
+                                }
+                            }
+                            if (!wasDragging && isDragging) {
+                                tracker.resetTracking()
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                                dragState.touchOwned = true
+                            }
+                            if ((owned || dragState.touchOwned) && dragState.touchHorizontal) {
+                                final.changes.forEach { it.consume() }
+                            }
+                            if (final.changes.none { it.pressed }) {
+                                completed = true
+                                releaseTopPull(tracker.calculateVelocity().y)
+                            }
+                        } while (final.changes.any { it.pressed })
+                    } finally {
+                        dragState.touchDown = false
+                        if (!completed && isDragging) {
+                            animateDragBackToRest()
+                        }
+                    }
+                }
+            }
+    }
+
+    val cProg = coverProgress.value.coerceIn(0f, 1f)
+    val contentProg = contentProgress.value.coerceIn(0f, 1f)
+    val dragFraction = ((1f - dragPose.scale) / 0.30f).coerceIn(0f, 1f)
+    val morphCornerDp = if (cProg >= 0.999f) (28f * dragFraction).dp else (28f * dragFraction * cProg).dp
+    val effectiveScale = if (isExiting) {
+        exitStartPose.scale * (0.88f + 0.12f * cProg)
+    } else {
+        dragPose.scale
+    }
+    val effectiveDimAlpha = if (isExiting) {
+        exitStartPose.dim * cProg
+    } else if (cProg < 0.999f) {
+        cProg
+    } else {
+        dragPose.dim
+    }
+    val underlyingBreath = if (isExiting) {
+        // Smoothly finish underlying MainTabs breathing -> 1.00 as Detail exits
+        1f - (1f - ((1f - exitStartPose.scale) / 0.30f).coerceIn(0f, 1f)) * cProg
+    } else if (cProg < 0.999f) {
+        1f - cProg
+    } else {
+        dragFraction
+    }
+    val showFlyingCover = (cProg < 0.999f || isExiting) &&
+        coverOrigin != null &&
+        destCoverRectInRoot != null &&
+        backdropBitmap?.takeIf { !it.isRecycled } != null
+
+    SideEffect {
+        onPullProgressChanged(underlyingBreath)
+    }
+    DisposableEffect(gid) {
+        onDispose { onPullProgressChanged(0f) }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) rootWindowPos = coords.positionInWindow()
+            }
+            .background(
+                if (hasLiveUnderlyingLayer && (cProg < 0.999f || dragFraction > 0.002f || isExiting)) {
+                    Color.Black.copy(alpha = effectiveDimAlpha.coerceIn(0f, 1f))
+                } else {
+                    bgColor
+                },
+            ),
+    ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(topPullGestureModifier)
+            .graphicsLayer {
+                translationX = if (isExiting) exitStartPose.x * cProg else dragPose.x
+                translationY = if (isExiting) exitStartPose.y + (1f - cProg) * 48f else dragPose.y
+                scaleX = effectiveScale
+                scaleY = effectiveScale
+                alpha = cProg
+                clip = morphCornerDp > 0.25.dp
+                shape = if (morphCornerDp > 0.25.dp) RoundedCornerShape(morphCornerDp) else RoundedCornerShape(0.dp)
+            }
             .background(bgColor)
             .imePadding(),
     ) {
-        // Subtle Hitonsee-matched blurred cover atmosphere fading cleanly into #000000
+        // 1:1 Hitonsee pre-blurred cover atmosphere + warm radial ambient glow (clipped strictly to bounds!)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(310.dp + statusTopDp),
+                .height(360.dp + statusTopDp)
+                .clipToBounds(),
         ) {
-            val safeBackdrop = backdropBitmap?.takeIf { !it.isRecycled }
-            if (safeBackdrop != null) {
-                val img = remember(safeBackdrop) { safeBackdrop.asImageBitmap() }
+            val safeBlurred = blurredBackdropBitmap?.takeIf { !it.isRecycled }
+            if (safeBlurred != null) {
+                val img = remember(safeBlurred) { safeBlurred.asImageBitmap() }
                 Image(
                     bitmap = img,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxSize()
-                        .blur(28.dp)
                         .graphicsLayer {
-                            alpha = 0.24f
-                            scaleX = 1.15f
-                            scaleY = 1.15f
+                            alpha = 0.28f
                         },
                 )
             }
@@ -329,11 +880,25 @@ fun DetailScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
+                        Brush.radialGradient(
+                            0.0f to glowColor.copy(alpha = 0.24f),
+                            0.52f to glowColor.copy(alpha = 0.08f),
+                            1.0f to Color.Transparent,
+                            center = Offset(280f, 180f),
+                            radius = 960f,
+                        ),
+                    ),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
                         Brush.verticalGradient(
-                            0.0f to glowColor.copy(alpha = 0.16f),
-                            0.42f to bgColor.copy(alpha = 0.65f),
-                            0.85f to bgColor.copy(alpha = 0.95f),
-                            1.0f to bgColor,
+                            0.00f to Color.Transparent,
+                            0.35f to bgColor.copy(alpha = 0.42f),
+                            0.68f to bgColor.copy(alpha = 0.82f),
+                            0.90f to bgColor.copy(alpha = 0.96f),
+                            1.00f to bgColor,
                         ),
                     ),
             )
@@ -344,36 +909,45 @@ fun DetailScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = statusTopDp + 64.dp, start = 14.dp, end = 14.dp),
+                        .padding(top = statusTopDp + 64.dp, start = 16.dp, end = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
+                        val skeletonCoverModifier = Modifier
+                            .width(180.dp)
+                            .aspectRatio(0.75f)
+                            .onGloballyPositioned { coords ->
+                                if (coords.isAttached && !isDragging && !isExiting && coords.size.width > 0) {
+                                    val tl = coords.positionInWindow() - rootWindowPos
+                                    destCoverRectInRoot = Rect(tl, Size(coords.size.width.toFloat(), coords.size.height.toFloat()))
+                                }
+                            }
+                            .graphicsLayer { alpha = if (showFlyingCover) 0f else 1f }
+                            .clip(RoundedCornerShape(6.dp))
                         if (coverUrl.isNotBlank()) {
                             EhAsyncBitmapImage(
                                 engine = controller.engine,
                                 url = coverUrl,
                                 contentDescription = null,
-                                modifier = Modifier
-                                    .width(136.dp)
-                                    .aspectRatio(0.71f)
-                                    .clip(RoundedCornerShape(6.dp)),
+                                modifier = skeletonCoverModifier,
                                 allowTapRetry = false,
                             )
                         } else {
-                            IgonsoShimmerBox(
-                                modifier = Modifier
-                                    .width(136.dp)
-                                    .aspectRatio(0.71f)
-                                    .clip(RoundedCornerShape(6.dp)),
-                            )
+                            IgonsoShimmerBox(modifier = skeletonCoverModifier)
                         }
                         Column(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .graphicsLayer {
+                                    alpha = contentProg
+                                    translationX = contentSlidePx * (1f - contentProg)
+                                },
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            IgonsoShimmerBox(modifier = Modifier.fillMaxWidth().height(18.dp).clip(RoundedCornerShape(4.dp)))
-                            IgonsoShimmerBox(modifier = Modifier.fillMaxWidth(0.76f).height(15.dp).clip(RoundedCornerShape(4.dp)))
-                            IgonsoShimmerBox(modifier = Modifier.fillMaxWidth(0.50f).height(12.dp).clip(RoundedCornerShape(4.dp)))
+                            IgonsoShimmerBox(modifier = Modifier.fillMaxWidth().height(22.dp).clip(RoundedCornerShape(4.dp)))
+                            IgonsoShimmerBox(modifier = Modifier.fillMaxWidth(0.72f).height(20.dp).clip(RoundedCornerShape(4.dp)))
+                            IgonsoShimmerBox(modifier = Modifier.fillMaxWidth(0.55f).height(16.dp).clip(RoundedCornerShape(4.dp)))
+                            IgonsoShimmerBox(modifier = Modifier.fillMaxWidth(0.45f).height(14.dp).clip(RoundedCornerShape(4.dp)))
                             Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp), color = accent)
@@ -382,7 +956,7 @@ fun DetailScreen(
                         }
                     }
                     IgonsoShimmerBox(modifier = Modifier.fillMaxWidth().height(46.dp).clip(RoundedCornerShape(10.dp)))
-                    IgonsoShimmerBox(modifier = Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(10.dp)))
+                    IgonsoShimmerBox(modifier = Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(10.dp)))
                 }
             }
             currentError.isNotBlank() -> {
@@ -455,18 +1029,46 @@ fun DetailScreen(
 
                 @Composable
                 fun DetailMetadataAndTagsColumn() {
-                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    val coverShape = RoundedCornerShape(6.dp)
+                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp)
+                                .graphicsLayer {
+                                    if (!useTabletSplit && motionEnabled()) {
+                                        val scrollPx = if (gridState.firstVisibleItemIndex == 0) {
+                                            gridState.firstVisibleItemScrollOffset.toFloat()
+                                        } else {
+                                            parallaxMaxPx
+                                        }
+                                        val ratio = (scrollPx / parallaxMaxPx).coerceIn(0f, 1f)
+                                        translationY = scrollPx * 0.16f
+                                        alpha = 1f - ratio * 0.42f
+                                    }
+                                },
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                             verticalAlignment = Alignment.Top,
                         ) {
-                            // Clean 6dp Hitonsee Cover (no border, tap starts reading)
+                            // 1:1 Hitonsee 180dp (3:4) hero cover with ambient drop shadow (tap starts reading)
                             Box(
                                 modifier = Modifier
-                                    .width(if (useTabletSplit) 124.dp else 138.dp)
-                                    .aspectRatio(0.71f)
-                                    .clip(RoundedCornerShape(6.dp))
+                                    .width(if (useTabletSplit) 156.dp else 180.dp)
+                                    .aspectRatio(0.75f)
+                                    .onGloballyPositioned { coords ->
+                                        if (coords.isAttached && !isDragging && !isExiting && coords.size.width > 0) {
+                                            val tl = coords.positionInWindow() - rootWindowPos
+                                            destCoverRectInRoot = Rect(tl, Size(coords.size.width.toFloat(), coords.size.height.toFloat()))
+                                        }
+                                    }
+                                    .graphicsLayer { alpha = if (showFlyingCover) 0f else 1f }
+                                    .shadow(
+                                        elevation = 16.dp,
+                                        shape = coverShape,
+                                        ambientColor = glowColor.copy(alpha = 0.36f),
+                                        spotColor = glowColor.copy(alpha = 0.50f),
+                                    )
+                                    .clip(coverShape)
                                     .background(MaterialTheme.colorScheme.surfaceContainerLow)
                                     .clickable { onStartRead(detail, resumePage) },
                             ) {
@@ -478,19 +1080,27 @@ fun DetailScreen(
                                 )
                             }
 
-                            // Right Metadata Column
+                            // 1:1 Hitonsee Right Metadata Column: evenly distributed top-to-bottom across cover height
+                            val coverTargetHeight = if (useTabletSplit) 208.dp else 240.dp
                             Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = coverTargetHeight)
+                                    .graphicsLayer {
+                                        alpha = contentProg
+                                        translationX = contentSlidePx * (1f - contentProg)
+                                    },
+                                verticalArrangement = EvenSpreadWithMinGap,
                             ) {
                                 val displayTitle = detail.titleJpn.ifBlank { detail.title }
                                 Text(
                                     text = displayTitle,
-                                    color = OledColors.TextPrimary,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
-                                    lineHeight = 21.sp,
-                                    maxLines = 4,
+                                    fontSize = 15.5.sp,
+                                    lineHeight = 20.sp,
+                                    maxLines = 3,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.combinedClickable(
                                         onClick = { showFullTitleDialog = true },
@@ -505,9 +1115,11 @@ fun DetailScreen(
                                 if (detail.uploader.isNotBlank()) {
                                     Text(
                                         text = detail.uploader,
+                                        style = MaterialTheme.typography.titleMedium,
                                         color = accent,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 15.sp,
+                                        lineHeight = 19.sp,
+                                        fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.clickable {
@@ -516,63 +1128,124 @@ fun DetailScreen(
                                     )
                                 }
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            if (!labState.authCookie.isLoggedIn) {
+                                                Toast.makeText(context, "请先登录后再评分", Toast.LENGTH_SHORT).show()
+                                                onOpenLogin()
+                                            } else {
+                                                showRatingDialog = true
+                                            }
+                                        },
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    Icon(
+                                        Icons.Rounded.Star,
+                                        contentDescription = "评分",
+                                        tint = OledColors.Warning,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = "%.2f (%d)".format(detail.rating, detail.ratingCount),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontSize = 13.5.sp,
+                                        lineHeight = 17.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Favorite,
+                                        contentDescription = "收藏数",
+                                        tint = accent,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = "${detail.favoriteCount}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontSize = 13.5.sp,
+                                        lineHeight = 17.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                                val compactSize = remember(detail.fileSize) { formatCompactFileSize(detail.fileSize) }
+                                val categoryWithSize = if (compactSize.isNotBlank()) {
+                                    "${detail.category.zhLabel} · $compactSize"
+                                } else {
+                                    detail.category.zhLabel
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .clickable {
-                                                if (!labState.authCookie.isLoggedIn) {
-                                                    Toast.makeText(context, "请先登录后再评分", Toast.LENGTH_SHORT).show()
-                                                    onOpenLogin()
-                                                } else {
-                                                    showRatingDialog = true
-                                                }
-                                            },
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(detail.category.colorHex)),
+                                    )
+                                    Text(
+                                        text = categoryWithSize,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontSize = 13.5.sp,
+                                        lineHeight = 17.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (detail.pages > 0) {
+                                    Text(
+                                        text = "${detail.pages} 页",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontSize = 13.5.sp,
+                                        lineHeight = 17.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.88f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = "#${detail.gid}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontSize = 15.sp,
+                                    lineHeight = 19.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.clickable {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("gid", detail.gid.toString()))
+                                        Toast.makeText(context, "已复制 #${detail.gid}", Toast.LENGTH_SHORT).show()
+                                    },
+                                )
+                                if (detail.posted.isNotBlank()) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Icon(Icons.Rounded.Star, contentDescription = null, tint = OledColors.Warning, modifier = Modifier.size(14.dp))
+                                        Icon(
+                                            imageVector = Icons.Rounded.Schedule,
+                                            contentDescription = "上传日期",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.82f),
+                                            modifier = Modifier.size(13.dp),
+                                        )
                                         Text(
-                                            text = "%.2f (%d)".format(detail.rating, detail.ratingCount),
-                                            color = OledColors.TextPrimary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
+                                            text = detail.posted.take(10),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontSize = 13.5.sp,
+                                            lineHeight = 17.5.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
                                         )
                                     }
-                                    Text("收藏 ${detail.favoriteCount}", color = OledColors.TextSecondary, fontSize = 12.sp, maxLines = 1)
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(detail.category.zhLabel, color = OledColors.TextSecondary, fontSize = 12.sp, maxLines = 1)
-                                    if (detail.pages > 0) Text("${detail.pages}P", color = OledColors.TextSecondary, fontSize = 12.sp, maxLines = 1)
-                                    if (detail.fileSize.isNotBlank()) Text(detail.fileSize, color = OledColors.TextSecondary, fontSize = 12.sp, maxLines = 1)
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = "#${detail.gid}",
-                                        color = OledColors.TextMuted,
-                                        fontSize = 11.5.sp,
-                                        maxLines = 1,
-                                        modifier = Modifier.clickable {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("gid", detail.gid.toString()))
-                                            Toast.makeText(context, "已复制 #${detail.gid}", Toast.LENGTH_SHORT).show()
-                                        },
-                                    )
-                                    if (detail.posted.isNotBlank()) Text(detail.posted.take(10), color = OledColors.TextMuted, fontSize = 11.5.sp, maxLines = 1)
-                                }
-                                if (detail.favoriteName.isNotBlank()) {
-                                    Text("★ ${detail.favoriteName}", color = favColor, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -583,7 +1256,13 @@ fun DetailScreen(
                             }
                         }
 
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(
+                            modifier = Modifier.graphicsLayer {
+                                alpha = contentProg
+                                translationY = contentSlidePx * (1f - contentProg)
+                            },
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             if (hasProgress) {
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
@@ -624,7 +1303,7 @@ fun DetailScreen(
                                     Text(if (hasProgress) "继续阅读 · P$resumePage" else "开始阅读", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 }
                             }
-                            Row(modifier = Modifier.fillMaxWidth().height(40.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth().height(44.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = if (isFav) favColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceContainer,
@@ -659,7 +1338,11 @@ fun DetailScreen(
                                             },
                                         ),
                                 ) {
-                                    Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
                                         Box(contentAlignment = Alignment.Center, modifier = Modifier.size(22.dp)) {
                                             val halo = favPulse.haloProgress
                                             if (halo > 0f) {
@@ -682,37 +1365,91 @@ fun DetailScreen(
                                                 )
                                             }
                                         }
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(if (isFav) "已收藏" else "收藏", color = if (isFav) favColor else OledColors.TextPrimary.copy(alpha = 0.88f), fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                        Spacer(Modifier.width(6.dp))
+                                        val favButtonLabel = if (isFav) detail.favoriteName.ifBlank { "已收藏" } else "收藏"
+                                        Text(
+                                            text = favButtonLabel,
+                                            color = if (isFav) favColor else OledColors.TextPrimary.copy(alpha = 0.90f),
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
+                                }
+                                // Scheme A (1:1 Hitonsee): 2nd wide symmetrical action button = Offline Download
+                                val dlTask = downloadTasks.firstOrNull { it.gid == detail.gid }
+                                val dlTint = when (dlTask?.status) {
+                                    DownloadStatus.COMPLETED -> OledColors.Success
+                                    DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> accent
+                                    DownloadStatus.PAUSED -> OledColors.Warning
+                                    DownloadStatus.FAILED -> OledColors.Danger
+                                    null -> OledColors.TextPrimary.copy(alpha = 0.90f)
+                                }
+                                val dlLabel = when (dlTask?.status) {
+                                    DownloadStatus.COMPLETED -> "已离线"
+                                    DownloadStatus.DOWNLOADING -> "下载 ${(dlTask.progress * 100).roundToInt()}%"
+                                    DownloadStatus.QUEUED -> "等待下载"
+                                    DownloadStatus.PAUSED -> "已暂停 ${(dlTask.progress * 100).roundToInt()}%"
+                                    DownloadStatus.FAILED -> "重试下载"
+                                    null -> "下载"
                                 }
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainer,
-                                    modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(10.dp)).clickable {
-                                        controller.loadGalleryTorrents()
-                                        showTorrentsSheet = true
+                                    color = if (dlTask?.status == DownloadStatus.COMPLETED) {
+                                        OledColors.Success.copy(alpha = 0.14f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainer
                                     },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            when (dlTask?.status) {
+                                                null -> {
+                                                    requestNotifPermission()
+                                                    controller.enqueueDownload(detail)
+                                                    Toast.makeText(context, "开始离线下载全本 (${detail.pages} 页)", Toast.LENGTH_SHORT).show()
+                                                }
+                                                DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
+                                                    controller.pauseDownload(detail.gid)
+                                                    Toast.makeText(context, "已暂停下载", Toast.LENGTH_SHORT).show()
+                                                }
+                                                DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
+                                                    requestNotifPermission()
+                                                    controller.resumeDownload(detail.gid)
+                                                    Toast.makeText(context, "继续下载...", Toast.LENGTH_SHORT).show()
+                                                }
+                                                DownloadStatus.COMPLETED -> {
+                                                    Toast.makeText(context, "已完整离线，阅读时自动 0ms 直读", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        },
                                 ) {
                                     Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.Link, contentDescription = "种子", tint = if (detail.torrentCount > 0) accent else OledColors.TextSecondary, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(if (detail.torrentCount > 0) "种子 (${detail.torrentCount})" else "种子", color = if (detail.torrentCount > 0) OledColors.TextPrimary else OledColors.TextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                                    }
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainer,
-                                    modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(10.dp)).clickable {
-                                        val q = buildSimilarGalleryQuery(detail)
-                                        if (q.isNotBlank()) onSearchTag(q)
-                                        else Toast.makeText(context, "未提取到可用于搜索相似画廊的标题关键词", Toast.LENGTH_SHORT).show()
-                                    },
-                                ) {
-                                    Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.AutoMirrored.Rounded.ManageSearch, contentDescription = "相似画廊", tint = OledColors.TextPrimary.copy(alpha = 0.85f), modifier = Modifier.size(17.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("相似画廊", color = OledColors.TextPrimary.copy(alpha = 0.88f), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                        Icon(
+                                            imageVector = when (dlTask?.status) {
+                                                DownloadStatus.COMPLETED -> Icons.Rounded.DownloadDone
+                                                DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> Icons.Rounded.Pause
+                                                DownloadStatus.PAUSED -> Icons.Rounded.PlayArrow
+                                                DownloadStatus.FAILED -> Icons.Rounded.Refresh
+                                                null -> Icons.Rounded.Download
+                                            },
+                                            contentDescription = dlLabel,
+                                            tint = dlTint,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = dlLabel,
+                                            color = dlTint,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
                                 }
                             }
@@ -965,10 +1702,7 @@ fun DetailScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(
-                    onClick = {
-                        keyboard?.hide()
-                        onBack()
-                    },
+                    onClick = { commitHitonseeExit() },
                     modifier = Modifier.size(44.dp),
                 ) {
                     Icon(
@@ -1053,82 +1787,99 @@ fun DetailScreen(
                     }
                 }
 
-                IconButton(
-                    onClick = {
-                        val link = "${labState.config.site.baseUrl}/g/$gid/$token/"
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("gallery_url", link))
-                        Toast.makeText(context, "已复制画廊链接", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.Share,
-                        contentDescription = "分享链接",
-                        tint = Color.White.copy(alpha = 0.86f),
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-
-                // Top-Right Naked Download Icon (replaces Refresh completely!)
-                matchedDetail?.let { d ->
-                    val topDlTask = downloadTasks.firstOrNull { it.gid == d.gid }
-                    val topDlTint = when (topDlTask?.status) {
-                        DownloadStatus.COMPLETED -> OledColors.Success
-                        DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> accent
-                        DownloadStatus.PAUSED -> OledColors.Warning
-                        DownloadStatus.FAILED -> OledColors.Danger
-                        null -> Color.White.copy(alpha = 0.86f)
-                    }
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                when (topDlTask?.status) {
-                                    null -> {
-                                        requestNotifPermission()
-                                        controller.enqueueDownload(d)
-                                        Toast.makeText(context, "开始离线下载全本 (${d.pages} 页)", Toast.LENGTH_SHORT).show()
-                                    }
-                                    DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
-                                        controller.pauseDownload(d.gid)
-                                        Toast.makeText(context, "已暂停下载", Toast.LENGTH_SHORT).show()
-                                    }
-                                    DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
-                                        requestNotifPermission()
-                                        controller.resumeDownload(d.gid)
-                                        Toast.makeText(context, "继续下载...", Toast.LENGTH_SHORT).show()
-                                    }
-                                    DownloadStatus.COMPLETED -> {
-                                        Toast.makeText(context, "已完整离线，阅读时自动 0ms 直读", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                // Top-Right Scheme A: ONLY Comment Bubble + clean MoreVert overflow menu (Similar / Torrents / Share / Refresh)
+                Box {
+                    IconButton(
+                        onClick = { showMoreMenu = true },
+                        modifier = Modifier.size(42.dp),
                     ) {
                         Icon(
-                            imageVector = when (topDlTask?.status) {
-                                DownloadStatus.COMPLETED -> Icons.Rounded.DownloadDone
-                                DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> Icons.Rounded.Pause
-                                DownloadStatus.PAUSED -> Icons.Rounded.PlayArrow
-                                DownloadStatus.FAILED -> Icons.Rounded.Refresh
-                                null -> Icons.Rounded.Download
-                            },
-                            contentDescription = "离线下载",
-                            tint = topDlTint,
-                            modifier = Modifier.size(21.dp),
+                            Icons.Rounded.MoreVert,
+                            contentDescription = "更多操作",
+                            tint = Color.White.copy(alpha = 0.88f),
+                            modifier = Modifier.size(22.dp),
                         )
-                        if (topDlTask?.status == DownloadStatus.DOWNLOADING || topDlTask?.status == DownloadStatus.QUEUED) {
-                            Text(
-                                text = "${(topDlTask.progress * 100).roundToInt()}%",
-                                color = topDlTint,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
+                    }
+                    DropdownMenu(
+                        expanded = showMoreMenu,
+                        onDismissRequest = { showMoreMenu = false },
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        matchedDetail?.let { d ->
+                            DropdownMenuItem(
+                                text = { Text("相似画廊", color = OledColors.TextPrimary, fontSize = 14.sp) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.ManageSearch,
+                                        contentDescription = null,
+                                        tint = OledColors.TextPrimary.copy(alpha = 0.86f),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    val q = buildSimilarGalleryQuery(d)
+                                    if (q.isNotBlank()) onSearchTag(q)
+                                    else Toast.makeText(context, "未提取到可用于搜索相似画廊的标题关键词", Toast.LENGTH_SHORT).show()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (d.torrentCount > 0) "种子下载 (${d.torrentCount})" else "种子下载",
+                                        color = if (d.torrentCount > 0) accent else OledColors.TextPrimary,
+                                        fontSize = 14.sp,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.Link,
+                                        contentDescription = null,
+                                        tint = if (d.torrentCount > 0) accent else OledColors.TextSecondary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    controller.loadGalleryTorrents()
+                                    showTorrentsSheet = true
+                                },
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("分享画廊链接", color = OledColors.TextPrimary, fontSize = 14.sp) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Share,
+                                    contentDescription = null,
+                                    tint = OledColors.TextPrimary.copy(alpha = 0.86f),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                val link = "${labState.config.site.baseUrl}/g/$gid/$token/"
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("gallery_url", link))
+                                Toast.makeText(context, "已复制画廊链接", Toast.LENGTH_SHORT).show()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("刷新画廊详情", color = OledColors.TextPrimary, fontSize = 14.sp) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    tint = OledColors.TextPrimary.copy(alpha = 0.86f),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                controller.openGalleryDetail(gid, token, initialCoverUrl, forceRefresh = true)
+                            },
+                        )
                     }
                 }
             }
@@ -1210,6 +1961,43 @@ fun DetailScreen(
                 }
             }
         }
+    }
+
+    // 1:1 Hitonsee Flying Hero Cover Overlay (pure geometry + RAM cover bitmap, ZERO GraphicsLayer.toImageBitmap crash!)
+    if (showFlyingCover) {
+        val originRect = coverOrigin.boundsInWindow.translate(-rootWindowPos)
+        val rawDest = destCoverRectInRoot!!
+        val poseForDest = if (isExiting) exitStartPose else dragPose
+        val posedDest = if (poseForDest == DetailDragPose()) {
+            rawDest
+        } else {
+            val cx = screenWidthPx * 0.5f
+            val cy = screenHeightPx * 0.5f
+            Rect(
+                left = (rawDest.left - cx) * poseForDest.scale + cx + poseForDest.x,
+                top = (rawDest.top - cy) * poseForDest.scale + cy + poseForDest.y,
+                right = (rawDest.right - cx) * poseForDest.scale + cx + poseForDest.x,
+                bottom = (rawDest.bottom - cy) * poseForDest.scale + cy + poseForDest.y,
+            )
+        }
+        val currentRect = lerpRect(originRect, posedDest, cProg)
+        val heroBmp = backdropBitmap?.takeIf { !it.isRecycled }
+        if (heroBmp != null && currentRect.width > 1f && currentRect.height > 1f) {
+            val heroImg = remember(heroBmp) { heroBmp.asImageBitmap() }
+            val wDp = with(density) { currentRect.width.toDp() }
+            val hDp = with(density) { currentRect.height.toDp() }
+            Image(
+                bitmap = heroImg,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .offset { IntOffset(currentRect.left.roundToInt(), currentRect.top.roundToInt()) }
+                    .width(wDp)
+                    .height(hDp)
+                    .clip(RoundedCornerShape(6.dp)),
+            )
+        }
+    }
     }
 
     // Full Title Modal

@@ -45,9 +45,11 @@ class EhDynamicPoolAndSocks5DnsTest {
         assertFalse("Poisoned IP must never enter pool", "199.59.148.10" in ips)
         assertFalse("Loopback IP must never enter pool", "127.0.0.1" in ips)
 
-        // Subdomains inherit dynamic pool cleanly, while upld.* remains excluded
+        // Frontend subdomains inherit dynamic pool cleanly, while upld.e-hentai.org keeps its dedicated upload IPs
         assertTrue("104.20.23.154" in EhBuiltinHosts.ipsFor("forums.e-hentai.org").orEmpty())
-        assertEquals(null, EhBuiltinHosts.ipsFor("upld.e-hentai.org"))
+        val upldIps = EhBuiltinHosts.ipsFor("upld.e-hentai.org").orEmpty()
+        assertTrue(upldIps.isNotEmpty())
+        assertFalse("Cloudflare frontend dynamic IP must never pollute upld.e-hentai.org", "104.20.23.154" in upldIps)
         assertTrue(EhBuiltinHosts.snapshotDynamicIps().keys == setOf("e-hentai.org"))
     }
 

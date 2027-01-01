@@ -2,6 +2,7 @@ package com.igonso.app.ui.viewmodel
 
 import android.content.Context
 import android.net.Uri
+import com.igonso.app.data.AppUpdateState
 import com.igonso.app.data.CustomHostsParser
 import com.igonso.app.data.DownloadGalleryTask
 import com.igonso.app.data.IgonsoEngine
@@ -181,6 +182,7 @@ class IgonsoController(val engine: IgonsoEngine) {
     val myTags: StateFlow<MyTagsUiState> get() = libraryAccountDelegate.myTags
     val webDavConfig: StateFlow<WebDavConfig> get() = libraryAccountDelegate.webDavConfig
     val webDavSyncing: StateFlow<Boolean> get() = libraryAccountDelegate.webDavSyncing
+    val updateState: StateFlow<AppUpdateState> get() = libraryAccountDelegate.updateState
     val browse: StateFlow<BrowseUiState> get() = browseDelegate.browse
     val detail: StateFlow<DetailUiState> get() = detailDelegate.detail
     val reader: StateFlow<ReaderUiState> get() = readerDelegate.reader
@@ -394,6 +396,7 @@ class IgonsoController(val engine: IgonsoEngine) {
     fun clearReaderPageCacheOnly(onDone: (() -> Unit)? = null) = libraryAccountDelegate.clearReaderPageCacheOnly(onDone)
 
     // ---- Account, Prefs & Network Config ----
+    fun checkAppUpdate(silent: Boolean = false) = libraryAccountDelegate.checkAppUpdate(silent)
     fun updateUiPrefs(next: IgonsoUiPrefs) = libraryAccountDelegate.updateUiPrefs(next)
     fun addBlockedTag(rawTag: String) = libraryAccountDelegate.addBlockedTag(rawTag)
     fun removeBlockedTag(tag: String) = libraryAccountDelegate.removeBlockedTag(tag)

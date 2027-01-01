@@ -43,12 +43,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
@@ -59,6 +63,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -69,11 +74,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -89,6 +96,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -96,10 +104,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.igonso.app.data.AppUpdateState
 import com.igonso.app.data.QuickSearchBookmark
 import com.igonso.app.data.store.IgonsoStoreJson
 import com.igonso.app.ui.components.BorderlessFeatheredBottomBar
+import com.igonso.app.ui.components.HomeArcRadialWheelOverlay
+import com.igonso.app.ui.components.HomeDialAction
 import com.igonso.app.ui.components.MainAppTab
+import com.igonso.app.ui.components.rememberHomeArcDialState
+import com.igonso.app.ui.interaction.IgonsoNavigationMotion
+import com.igonso.app.ui.interaction.ScrollLinkedChromeState
+import com.igonso.app.ui.screens.AboutUpdateScreen
 import com.igonso.app.ui.screens.AccountLoginScreen
 import com.igonso.app.ui.screens.BookmarksScreen
 import com.igonso.app.ui.screens.BrowseScreen
@@ -113,6 +128,8 @@ import com.igonso.app.ui.screens.GalleryListScreen
 import com.igonso.app.ui.screens.GalleryListSessionRegistry
 import com.igonso.app.ui.screens.HistoryScreen
 import com.igonso.app.ui.screens.ImageLookupRequestPayload
+import com.igonso.app.ui.screens.ImageSearchEngine
+import com.igonso.app.ui.screens.ImageSearchWorkbenchScreen
 import com.igonso.app.ui.screens.NetworkLabScreen
 import com.igonso.app.ui.screens.ReaderScreen
 import com.igonso.app.ui.screens.SearchScreen
@@ -125,6 +142,7 @@ import com.igonso.app.ui.theme.OledColors
 import com.igonso.app.ui.viewmodel.IgonsoController
 import com.igonso.eh.model.EhCategory
 import com.igonso.eh.model.SearchTab
+import com.igonso.eh.model.ToplistPeriod
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -184,11 +202,16 @@ sealed interface IgonsoRoute {
     data object History : IgonsoRoute
     data object CommunityToplist : IgonsoRoute
     data object Settings : IgonsoRoute
+    data object About : IgonsoRoute
     data object ContentFilter : IgonsoRoute
     data object NetworkLab : IgonsoRoute
     data object DevConsole : IgonsoRoute
     data object AccountLogin : IgonsoRoute
     data object WebLogin : IgonsoRoute
+    data class ImageSearchWorkbench(
+        val initialEngine: String = ImageSearchEngine.SOUTUBOT.name,
+        val imageLookupSessionId: String = "",
+    ) : IgonsoRoute
 }
 
 @Serializable
@@ -224,6 +247,7 @@ sealed interface SavedRouteDto {
     @Serializable @SerialName("history") data object History : SavedRouteDto
     @Serializable @SerialName("community_toplist") data object CommunityToplist : SavedRouteDto
     @Serializable @SerialName("settings") data object Settings : SavedRouteDto
+    @Serializable @SerialName("about") data object About : SavedRouteDto
     @Serializable @SerialName("content_filter") data object ContentFilter : SavedRouteDto
     @Serializable @SerialName("lab") data object NetworkLab : SavedRouteDto
     @Serializable @SerialName("dev") data object DevConsole : SavedRouteDto
@@ -274,11 +298,13 @@ internal object IgonsoRouteSerializer {
                     IgonsoRoute.History -> add(SavedRouteDto.History)
                     IgonsoRoute.CommunityToplist -> add(SavedRouteDto.CommunityToplist)
                     IgonsoRoute.Settings -> add(SavedRouteDto.Settings)
+                    IgonsoRoute.About -> add(SavedRouteDto.About)
                     IgonsoRoute.ContentFilter -> add(SavedRouteDto.ContentFilter)
                     IgonsoRoute.NetworkLab -> add(SavedRouteDto.NetworkLab)
                     IgonsoRoute.DevConsole -> add(SavedRouteDto.DevConsole)
                     IgonsoRoute.AccountLogin -> add(SavedRouteDto.AccountLogin)
                     IgonsoRoute.WebLogin -> Unit // Transient WebView flow never survives process death
+                    is IgonsoRoute.ImageSearchWorkbench -> Unit // Transient WebView workbench
                 }
             }
         }
@@ -329,6 +355,7 @@ internal object IgonsoRouteSerializer {
                 SavedRouteDto.History -> IgonsoRoute.History
                 SavedRouteDto.CommunityToplist -> IgonsoRoute.CommunityToplist
                 SavedRouteDto.Settings -> IgonsoRoute.Settings
+                SavedRouteDto.About -> IgonsoRoute.About
                 SavedRouteDto.ContentFilter -> IgonsoRoute.ContentFilter
                 SavedRouteDto.NetworkLab -> IgonsoRoute.NetworkLab
                 SavedRouteDto.DevConsole -> IgonsoRoute.DevConsole
@@ -441,6 +468,19 @@ class IgonsoAppViewModel(
             }
             persistNavState()
         }
+    }
+
+    /**
+     * Replaces the transient top route (e.g. `IgonsoRoute.Search`) with [next] so Back returns
+     * directly to the previous `GalleryList` / `MainTabs` (lossless browser-grade search stack!).
+     */
+    fun replaceTopRoute(next: IgonsoRoute) {
+        if (backStack.size > 1) {
+            backStack[backStack.lastIndex] = next
+        } else {
+            backStack.add(next)
+        }
+        persistNavState()
     }
 
     fun popRoute(): IgonsoRoute? {
@@ -613,6 +653,7 @@ class MainActivity : ComponentActivity() {
                             bytes = prepared.first,
                             fileName = prepared.second,
                             useSimilarity = true,
+                            showExpunged = true,
                         )
                     )
                     appVm.pushRoute(
@@ -909,11 +950,16 @@ fun IgonsoAppRoot(
     var userScrollTopNonce by remember { mutableIntStateOf(0) }
     var favSelectionMode by remember { mutableStateOf(false) }
     var devConsoleUnlocked by rememberSaveable { mutableStateOf(BuildConfig.DEBUG) }
+    var dismissedUpdateTag by rememberSaveable { mutableStateOf("") }
+    val updateState by controller.updateState.collectAsState()
     val saveableStateHolder = rememberSaveableStateHolder()
 
     LaunchedEffect(Unit) {
         if (controller.uiPrefs.value.webDavAutoSyncOnStart && controller.webDavConfig.value.isConfigured) {
             controller.syncWebDavTwoWay()
+        }
+        if (controller.uiPrefs.value.autoCheckUpdateEnabled && controller.updateState.value is AppUpdateState.Idle) {
+            controller.checkAppUpdate(silent = true)
         }
     }
 
@@ -946,33 +992,72 @@ fun IgonsoAppRoot(
         return cleaned.removeSuffix("$")
     }
 
+    val detailPullProgress = remember { mutableFloatStateOf(0f) }
+
     fun pushRoute(next: IgonsoRoute) {
+        // Seed pull=1f on Frame 0 when entering Detail from MainTabs so the base layer stays live seamlessly
+        detailPullProgress.floatValue = if (backStack.size == 1 && next is IgonsoRoute.Detail) 1f else 0f
         appVm.pushRoute(next)
     }
 
+    fun replaceTopRoute(next: IgonsoRoute) {
+        detailPullProgress.floatValue = 0f
+        appVm.replaceTopRoute(next)
+    }
+
     fun popRoute() {
+        detailPullProgress.floatValue = 0f
         val prevDepth = backStack.size
         val popped = appVm.popRoute()
         when (popped) {
-            is IgonsoRoute.Detail -> saveableStateHolder.removeState(detailStateKey(popped, prevDepth))
+            is IgonsoRoute.Detail -> {
+                val k = detailStateKey(popped, prevDepth)
+                saveableStateHolder.removeState(k)
+                com.igonso.app.ui.interaction.DetailCoverOriginRegistry.remove(k)
+            }
             is IgonsoRoute.GalleryList -> {
                 val k = galleryListStateKey(popped, prevDepth)
+                val stillReferenced = popped.imageLookupSessionId.isNotBlank() &&
+                    appVm.backStack.any {
+                        (it is IgonsoRoute.ImageSearchWorkbench && it.imageLookupSessionId == popped.imageLookupSessionId) ||
+                            (it is IgonsoRoute.GalleryList && it.imageLookupSessionId == popped.imageLookupSessionId)
+                    }
+                GalleryListSessionRegistry.remove(k, if (stillReferenced) "" else popped.imageLookupSessionId)
                 saveableStateHolder.removeState(k)
-                GalleryListSessionRegistry.remove(k, popped.imageLookupSessionId)
+            }
+            is IgonsoRoute.ImageSearchWorkbench -> {
+                val sid = popped.imageLookupSessionId
+                if (sid.isNotBlank()) {
+                    val stillReferenced = appVm.backStack.any {
+                        (it is IgonsoRoute.GalleryList && it.imageLookupSessionId == sid) ||
+                            (it is IgonsoRoute.ImageSearchWorkbench && it.imageLookupSessionId == sid)
+                    }
+                    if (!stillReferenced) GalleryListSessionRegistry.removeImageLookup(sid)
+                }
             }
             else -> Unit
         }
     }
 
     fun popToMainTab(tab: MainAppTab) {
+        detailPullProgress.floatValue = 0f
         val removed = appVm.popToMainTab(tab)
         removed.forEach { (popped, depth) ->
             when (popped) {
-                is IgonsoRoute.Detail -> saveableStateHolder.removeState(detailStateKey(popped, depth))
+                is IgonsoRoute.Detail -> {
+                    val k = detailStateKey(popped, depth)
+                    saveableStateHolder.removeState(k)
+                    com.igonso.app.ui.interaction.DetailCoverOriginRegistry.remove(k)
+                }
                 is IgonsoRoute.GalleryList -> {
                     val k = galleryListStateKey(popped, depth)
                     saveableStateHolder.removeState(k)
                     GalleryListSessionRegistry.remove(k, popped.imageLookupSessionId)
+                }
+                is IgonsoRoute.ImageSearchWorkbench -> {
+                    if (popped.imageLookupSessionId.isNotBlank()) {
+                        GalleryListSessionRegistry.removeImageLookup(popped.imageLookupSessionId)
+                    }
                 }
                 else -> Unit
             }
@@ -1023,10 +1108,42 @@ fun IgonsoAppRoot(
 
     LaunchedEffect(currentRoute) {
         onReaderActiveChanged(currentRoute is IgonsoRoute.Reader)
+        if (currentRoute !is IgonsoRoute.Detail) {
+            detailPullProgress.floatValue = 0f
+        }
     }
 
-    BackHandler(enabled = !isLocked && (backStack.size > 1 || activeTab != MainAppTab.EXPLORE)) {
+    BackHandler(enabled = !isLocked && activeTab != MainAppTab.EXPLORE && backStack.size == 1) {
         popRoute()
+    }
+
+    val overlayRoute: IgonsoRoute? = currentRoute.takeUnless { it == IgonsoRoute.MainTabs }
+    val isMainTabsActive = overlayRoute == null
+    val isDetailOverMainTabs = overlayRoute is IgonsoRoute.Detail && stackDepth == 2
+    val isHierarchicalOverMainTabs = overlayRoute != null && stackDepth == 2 && !isDetailOverMainTabs
+
+    // 1:1 Hitonsee NavigationMotion background parallax (-26% X, 0.955 scale, 0.48 dim) for persistent MainTabs!
+    // Strictly suppressed at stackDepth >= 3 so MainTabs NEVER flashes through Detail -> Reader/GalleryList transitions!
+    val mainTabsParallax = remember { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(isHierarchicalOverMainTabs, isDetailOverMainTabs, stackDepth) {
+        when {
+            stackDepth >= 3 -> mainTabsParallax.snapTo(1f)
+            isDetailOverMainTabs -> mainTabsParallax.snapTo(0f)
+            else -> {
+                val target = if (isHierarchicalOverMainTabs) 1f else 0f
+                if (com.igonso.app.ui.interaction.motionEnabled()) {
+                    mainTabsParallax.animateTo(
+                        targetValue = target,
+                        animationSpec = androidx.compose.animation.core.spring(
+                            stiffness = IgonsoNavigationMotion.HierarchicalSpringStiffness,
+                            dampingRatio = IgonsoNavigationMotion.HierarchicalSpringDampingRatio,
+                        ),
+                    )
+                } else {
+                    mainTabsParallax.snapTo(target)
+                }
+            }
+        }
     }
 
     IgonsoTheme(palette = labState.palette) {
@@ -1035,169 +1152,297 @@ fun IgonsoAppRoot(
                 .fillMaxSize()
                 .background(OledColors.Background),
         ) {
+            // Persistent Base Layer: MainTabs stays mounted underneath Detail & hierarchical routes!
+            // - Depth >= 3: strictly hidden (alpha = 0f, zero overdraw, zero bleed-through on push/pop)
+            // - Depth 2 Detail: live reverse depth breathing ONLY during Cover-Hero flight or pull-down (pull > 0)
+            // - Depth 2 Hierarchical: exact Hitonsee NavigationMotion parallax (-26% X, 0.955 scale, 0.48 alpha)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val pull = detailPullProgress.floatValue
+                        val hDepth = mainTabsParallax.value
+                        when {
+                            stackDepth >= 3 -> {
+                                translationX = 0f
+                                scaleX = 1f
+                                scaleY = 1f
+                                alpha = 0f
+                            }
+                            isDetailOverMainTabs -> {
+                                translationX = 0f
+                                val s = if (pull > 0.002f) 0.955f + 0.045f * pull else 1f
+                                scaleX = s
+                                scaleY = s
+                                alpha = if (pull > 0.002f) 1f else 0f
+                            }
+                            isMainTabsActive && hDepth <= 0.002f -> {
+                                translationX = 0f
+                                scaleX = 1f
+                                scaleY = 1f
+                                alpha = 1f
+                            }
+                            else -> {
+                                translationX = -size.width * IgonsoNavigationMotion.BackgroundParallaxFraction * hDepth
+                                val s = 1f - (1f - IgonsoNavigationMotion.BackgroundDepthScale) * hDepth
+                                scaleX = s
+                                scaleY = s
+                                alpha = if (hDepth >= 0.999f && !isMainTabsActive) 0f
+                                else 1f - (1f - IgonsoNavigationMotion.BackgroundDimAlpha) * hDepth
+                            }
+                        }
+                    },
+            ) {
+                val tabScope = rememberCoroutineScope()
+                val pagerState = rememberPagerState(
+                    initialPage = activeTab.index,
+                    pageCount = { MainAppTab.ordered.size },
+                )
+                val homeChromeState = remember(tabScope) { ScrollLinkedChromeState(tabScope) }
+                val favoritesChromeState = remember(tabScope) { ScrollLinkedChromeState(tabScope) }
+                val homeDialState = rememberHomeArcDialState()
+                var favoritesDeckExpanded by remember { mutableStateOf(false) }
+                var openHomeFilterNonce by remember { mutableIntStateOf(0) }
+                var openHomeBookmarksNonce by remember { mutableIntStateOf(0) }
+
+                DisposableEffect(homeChromeState, favoritesChromeState) {
+                    onDispose {
+                        homeChromeState.dispose()
+                        favoritesChromeState.dispose()
+                    }
+                }
+
+                fun dispatchHomeDialAction(action: HomeDialAction) {
+                    homeChromeState.reveal(animate = true)
+                    val curBrowse = controller.browse.value
+                    when (action) {
+                        is HomeDialAction.SelectChannel -> {
+                            if (action.tab == SearchTab.TOPLIST && action.toplistPeriod != null) {
+                                if (curBrowse.tab != SearchTab.TOPLIST) {
+                                    controller.selectTab(SearchTab.TOPLIST)
+                                }
+                                controller.selectToplistPeriod(action.toplistPeriod)
+                            } else {
+                                controller.selectTab(action.tab)
+                            }
+                        }
+                        is HomeDialAction.ApplyBookmark -> {
+                            openQuickSearchBookmark(action.bookmark, preferStackedList = false)
+                        }
+                        HomeDialAction.OpenBookmarkManager -> {
+                            openHomeBookmarksNonce++
+                        }
+                    }
+                }
+
+                // Sync user swipe -> ViewModel activeTab & reset overlays/chrome
+                LaunchedEffect(pagerState) {
+                    snapshotFlow { pagerState.settledPage }
+                        .distinctUntilChanged()
+                        .collect { page ->
+                            val tab = MainAppTab.fromIndex(page)
+                            if (appVm.activeTab != tab) {
+                                appVm.selectMainTab(tab)
+                            }
+                            if (tab != MainAppTab.EXPLORE) {
+                                homeDialState.dismiss()
+                                homeChromeState.reveal(animate = false)
+                            }
+                            if (tab != MainAppTab.FAVORITES) {
+                                favoritesDeckExpanded = false
+                                favoritesChromeState.reveal(animate = false)
+                            }
+                        }
+                }
+
+                // Sync programmatic activeTab change (e.g. Back button / popToMainTab) -> pagerState
+                LaunchedEffect(activeTab) {
+                    if (pagerState.currentPage != activeTab.index && !pagerState.isScrollInProgress) {
+                        pagerState.animateScrollToPage(
+                            page = activeTab.index,
+                            animationSpec = IgonsoNavigationMotion.MainTabAnimationSpec,
+                        )
+                    }
+                }
+
+                // True Edge-to-Edge Full-Bleed MainTabs (1:1 Hitonsee v1.4.0)
+                val statusBarInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                val navigationBarInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                val mainBottomPad = if (uiPrefs.hideBottomNavBar) {
+                    navigationBarInset.value.toInt() + 14
+                } else {
+                    navigationBarInset.value.toInt() + 62
+                }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    HorizontalPager(
+                        state = pagerState,
+                        beyondViewportPageCount = 2,
+                        userScrollEnabled = isMainTabsActive && !homeDialState.isOpen && !favoritesDeckExpanded,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { page ->
+                        val tab = MainAppTab.fromIndex(page)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    val pageOffset = abs(
+                                        (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
+                                    ).coerceIn(0f, 1f)
+                                    val scale = 1f - 0.016f * pageOffset
+                                    scaleX = scale
+                                    scaleY = scale
+                                },
+                        ) {
+                            saveableStateHolder.SaveableStateProvider(key = tab.name) {
+                                when (tab) {
+                                    MainAppTab.EXPLORE -> BrowseScreen(
+                                        controller = controller,
+                                        scrollToTopNonce = browseScrollTopNonce,
+                                        onOpenDetail = { gid, token, coverUrl ->
+                                            pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
+                                        },
+                                        onOpenSearch = { pushRoute(IgonsoRoute.Search()) },
+                                        onOpenDevConsole = { pushRoute(IgonsoRoute.NetworkLab) },
+                                        onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
+                                        onOpenBookmark = { bm -> openQuickSearchBookmark(bm, preferStackedList = false) },
+                                        onEditBookmark = { bm -> openEditQuickSearchBookmark(bm) },
+                                        statusBarInset = statusBarInset,
+                                        bottomPaddingDp = mainBottomPad,
+                                        chromeState = homeChromeState,
+                                        dialState = homeDialState,
+                                        onDialAction = ::dispatchHomeDialAction,
+                                        openFilterSheetNonce = openHomeFilterNonce,
+                                        openQuickSearchSheetNonce = openHomeBookmarksNonce,
+                                    )
+                                    MainAppTab.FAVORITES -> FavoritesScreen(
+                                        controller = controller,
+                                        scrollToTopNonce = favScrollTopNonce,
+                                        onOpenDetail = { gid, token, coverUrl ->
+                                            pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
+                                        },
+                                        onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
+                                        statusBarInset = statusBarInset,
+                                        bottomPaddingDp = mainBottomPad,
+                                        onSelectionModeChanged = { favSelectionMode = it },
+                                        chromeState = favoritesChromeState,
+                                        onDeckExpandedChanged = { favoritesDeckExpanded = it },
+                                    )
+                                    MainAppTab.USER -> UserCenterScreen(
+                                        controller = controller,
+                                        scrollToTopNonce = userScrollTopNonce,
+                                        onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
+                                        onOpenSettings = { pushRoute(IgonsoRoute.Settings) },
+                                        onOpenDownloads = { pushRoute(IgonsoRoute.Downloads) },
+                                        onOpenBookmarks = { pushRoute(IgonsoRoute.Bookmarks) },
+                                        onOpenHistory = { pushRoute(IgonsoRoute.History) },
+                                        onOpenCommunityToplist = { pushRoute(IgonsoRoute.CommunityToplist) },
+                                        onOpenContentFilter = { pushRoute(IgonsoRoute.ContentFilter) },
+                                        statusBarInset = statusBarInset,
+                                        bottomPaddingDp = mainBottomPad,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Isolated child composable so reading collapseFraction / pagerOffset NEVER recomposes MainTabs!
+                    MainTabsBottomBarOverlay(
+                        pagerState = pagerState,
+                        homeChromeState = homeChromeState,
+                        favoritesChromeState = favoritesChromeState,
+                        hideBottomNavBar = uiPrefs.hideBottomNavBar,
+                        favSelectionMode = favSelectionMode,
+                        navigationBarInset = navigationBarInset,
+                        onSelectTab = { target ->
+                            homeChromeState.reveal(animate = true)
+                            favoritesChromeState.reveal(animate = true)
+                            appVm.selectMainTab(target)
+                            tabScope.launch {
+                                pagerState.animateScrollToPage(
+                                    page = target.index,
+                                    animationSpec = IgonsoNavigationMotion.MainTabAnimationSpec,
+                                )
+                            }
+                        },
+                        onReselectTab = { tab ->
+                            homeChromeState.reveal(animate = true)
+                            favoritesChromeState.reveal(animate = true)
+                            when (tab) {
+                                MainAppTab.EXPLORE -> browseScrollTopNonce++
+                                MainAppTab.FAVORITES -> favScrollTopNonce++
+                                MainAppTab.USER -> userScrollTopNonce++
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+
+                    // Isolated child composable so browse/bookmarks updates only affect the radial dial when open!
+                    MainTabsRadialDialHost(
+                        controller = controller,
+                        dialState = homeDialState,
+                        onAction = ::dispatchHomeDialAction,
+                    )
+                }
+            }
+
+            // Registered AFTER MainTabs so Back pops non-Detail overlay routes (Detail owns its own CoverReturn BackHandler!)
+            BackHandler(enabled = !isLocked && stackDepth > 1 && overlayRoute !is IgonsoRoute.Detail) {
+                popRoute()
+            }
+
             AnimatedContent(
-                targetState = currentRoute to stackDepth,
+                targetState = overlayRoute to stackDepth,
                 transitionSpec = {
                     val (fromRoute, fromDepth) = initialState
                     val (toRoute, toDepth) = targetState
-                    when {
-                        toRoute is IgonsoRoute.Reader -> {
-                            (fadeIn(tween(260, easing = FastOutSlowInEasing)) +
-                                scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.95f)) togetherWith
-                                (fadeOut(tween(180)) + scaleOut(tween(200), targetScale = 1.02f))
+                    val isPop = toDepth < fromDepth
+                    val isPush = toDepth > fromDepth
+                    // 1:1 Hitonsee AppScreen.kt NavHost transitions:
+                    // - Pushing Detail: EnterTransition.None + ExitTransition.None (Detail runs Cover-Hero flight)
+                    // - Popping Detail: EnterTransition.None + ExitTransition.None (Detail already ran Cover-Hero exit)
+                    // - ALL other routes (Tag/GalleryList, Reader, Search, Settings, History, etc.):
+                    //   Unified Hitonsee NavigationMotion.hierarchicalEnter/Exit/PopEnter/PopExit with depth zIndex!
+                    val transform = when {
+                        isPush && toRoute is IgonsoRoute.Detail -> {
+                            androidx.compose.animation.EnterTransition.None togetherWith
+                                androidx.compose.animation.ExitTransition.None
                         }
-                        fromRoute is IgonsoRoute.Reader -> {
-                            (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
-                                scaleIn(tween(220, easing = FastOutSlowInEasing), initialScale = 1.02f)) togetherWith
-                                (fadeOut(tween(200)) + scaleOut(tween(200), targetScale = 0.95f))
+                        isPop && fromRoute is IgonsoRoute.Detail -> {
+                            androidx.compose.animation.EnterTransition.None togetherWith
+                                androidx.compose.animation.ExitTransition.None
                         }
-                        toDepth >= fromDepth -> {
-                            (fadeIn(tween(240, easing = FastOutSlowInEasing)) +
-                                slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 10 }) togetherWith
-                                (fadeOut(tween(190)) + scaleOut(tween(220), targetScale = 0.97f) +
-                                    slideOutHorizontally(tween(220)) { -it / 22 })
+                        toRoute == null -> {
+                            androidx.compose.animation.EnterTransition.None togetherWith
+                                IgonsoNavigationMotion.hierarchicalPopExit()
+                        }
+                        fromRoute == null -> {
+                            IgonsoNavigationMotion.hierarchicalEnter() togetherWith
+                                androidx.compose.animation.ExitTransition.None
+                        }
+                        isPop -> {
+                            IgonsoNavigationMotion.hierarchicalPopEnter() togetherWith
+                                IgonsoNavigationMotion.hierarchicalPopExit()
                         }
                         else -> {
-                            (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
-                                scaleIn(tween(240, easing = FastOutSlowInEasing), initialScale = 0.97f) +
-                                slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 22 }) togetherWith
-                                (fadeOut(tween(180)) + slideOutHorizontally(tween(200)) { it / 10 })
+                            IgonsoNavigationMotion.hierarchicalEnter() togetherWith
+                                IgonsoNavigationMotion.hierarchicalExit()
                         }
+                    }
+                    // Crucial for 3D depth deck: on Push incoming sits on top; on Pop outgoing slides off ON TOP!
+                    transform.apply {
+                        targetContentZIndex = if (toDepth == fromDepth) toDepth.toFloat() + 0.5f else toDepth.toFloat()
                     }
                 },
                 label = "igonso_nav_transition",
             ) { (current, depth) ->
+                if (current == null) {
+                    // MainTabs is visible directly underneath
+                    return@AnimatedContent
+                }
                 when (current) {
-                    IgonsoRoute.MainTabs -> {
-                        val tabScope = rememberCoroutineScope()
-                        val pagerState = rememberPagerState(
-                            initialPage = activeTab.index,
-                            pageCount = { MainAppTab.ordered.size },
-                        )
+                    IgonsoRoute.MainTabs -> Unit
 
-                        // Sync user swipe -> ViewModel activeTab
-                        LaunchedEffect(pagerState) {
-                            snapshotFlow { pagerState.settledPage }
-                                .distinctUntilChanged()
-                                .collect { page ->
-                                    val tab = MainAppTab.fromIndex(page)
-                                    if (appVm.activeTab != tab) {
-                                        appVm.selectMainTab(tab)
-                                    }
-                                }
-                        }
-
-                        // Sync programmatic activeTab change (e.g. Back button / popToMainTab) -> pagerState
-                        LaunchedEffect(activeTab) {
-                            if (pagerState.currentPage != activeTab.index && !pagerState.isScrollInProgress) {
-                                pagerState.animateScrollToPage(
-                                    page = activeTab.index,
-                                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-                                )
-                            }
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .systemBarsPadding(),
-                        ) {
-                            HorizontalPager(
-                                state = pagerState,
-                                beyondViewportPageCount = 2,
-                                modifier = Modifier.fillMaxSize(),
-                            ) { page ->
-                                val tab = MainAppTab.fromIndex(page)
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .graphicsLayer {
-                                            val pageOffset = abs(
-                                                (pagerState.currentPage - page) + pagerState.currentPageOffsetFraction
-                                            ).coerceIn(0f, 1f)
-                                            val scale = 1f - 0.016f * pageOffset
-                                            scaleX = scale
-                                            scaleY = scale
-                                        },
-                                ) {
-                                    val mainBottomPad = if (uiPrefs.hideBottomNavBar) 14 else 78
-                                    saveableStateHolder.SaveableStateProvider(key = tab.name) {
-                                        when (tab) {
-                                            MainAppTab.EXPLORE -> BrowseScreen(
-                                                controller = controller,
-                                                scrollToTopNonce = browseScrollTopNonce,
-                                                onOpenDetail = { gid, token, coverUrl ->
-                                                    pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
-                                                },
-                                                onOpenSearch = { pushRoute(IgonsoRoute.Search()) },
-                                                onOpenDevConsole = { pushRoute(IgonsoRoute.NetworkLab) },
-                                                onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
-                                                onOpenBookmark = { bm -> openQuickSearchBookmark(bm, preferStackedList = false) },
-                                                onEditBookmark = { bm -> openEditQuickSearchBookmark(bm) },
-                                                bottomPaddingDp = mainBottomPad,
-                                            )
-                                            MainAppTab.FAVORITES -> FavoritesScreen(
-                                                controller = controller,
-                                                scrollToTopNonce = favScrollTopNonce,
-                                                onOpenDetail = { gid, token, coverUrl ->
-                                                    pushRoute(IgonsoRoute.Detail(gid, token, coverUrl))
-                                                },
-                                                onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
-                                                bottomPaddingDp = mainBottomPad,
-                                                onSelectionModeChanged = { favSelectionMode = it },
-                                            )
-                                            MainAppTab.USER -> UserCenterScreen(
-                                                controller = controller,
-                                                scrollToTopNonce = userScrollTopNonce,
-                                                onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
-                                                onOpenSettings = { pushRoute(IgonsoRoute.Settings) },
-                                                onOpenDownloads = { pushRoute(IgonsoRoute.Downloads) },
-                                                onOpenBookmarks = { pushRoute(IgonsoRoute.Bookmarks) },
-                                                onOpenHistory = { pushRoute(IgonsoRoute.History) },
-                                                onOpenCommunityToplist = { pushRoute(IgonsoRoute.CommunityToplist) },
-                                                onOpenContentFilter = { pushRoute(IgonsoRoute.ContentFilter) },
-                                                bottomPaddingDp = mainBottomPad,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            val showBottomBar = !uiPrefs.hideBottomNavBar &&
-                                !(MainAppTab.fromIndex(pagerState.currentPage) == MainAppTab.FAVORITES && favSelectionMode)
-                            AnimatedVisibility(
-                                visible = showBottomBar,
-                                enter = fadeIn(tween(160)),
-                                exit = fadeOut(tween(120)),
-                                modifier = Modifier.align(Alignment.BottomCenter),
-                            ) {
-                                val livePagerPos = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-                                    .coerceIn(0f, MainAppTab.ordered.lastIndex.toFloat())
-                                BorderlessFeatheredBottomBar(
-                                    selectedTab = MainAppTab.fromIndex(pagerState.currentPage),
-                                    pagerPosition = livePagerPos,
-                                    onTabSelected = { target ->
-                                        appVm.selectMainTab(target)
-                                        tabScope.launch {
-                                            pagerState.animateScrollToPage(
-                                                page = target.index,
-                                                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-                                            )
-                                        }
-                                    },
-                                    onActiveTabReselected = {
-                                        when (MainAppTab.fromIndex(pagerState.currentPage)) {
-                                            MainAppTab.EXPLORE -> browseScrollTopNonce++
-                                            MainAppTab.FAVORITES -> favScrollTopNonce++
-                                            MainAppTab.USER -> userScrollTopNonce++
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    IgonsoRoute.Downloads -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.Downloads -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         DownloadsScreen(
                             controller = controller,
                             onBack = { popRoute() },
@@ -1211,7 +1456,7 @@ fun IgonsoAppRoot(
                         )
                     }
 
-                    IgonsoRoute.Bookmarks -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.Bookmarks -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         BookmarksScreen(
                             controller = controller,
                             onBack = { popRoute() },
@@ -1231,7 +1476,7 @@ fun IgonsoAppRoot(
                         )
                     }
 
-                    IgonsoRoute.History -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.History -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         HistoryScreen(
                             controller = controller,
                             onBack = { popRoute() },
@@ -1241,25 +1486,34 @@ fun IgonsoAppRoot(
                         )
                     }
 
-                    IgonsoRoute.Settings -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.Settings -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         SettingsScreen(
+                            controller = controller,
+                            devConsoleUnlocked = devConsoleUnlocked,
+                            onBack = { popRoute() },
+                            onOpenLab = { pushRoute(IgonsoRoute.NetworkLab) },
+                            onOpenDevConsole = { pushRoute(IgonsoRoute.DevConsole) },
+                            onOpenAbout = { pushRoute(IgonsoRoute.About) },
+                        )
+                    }
+
+                    IgonsoRoute.About -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
+                        AboutUpdateScreen(
                             controller = controller,
                             devConsoleUnlocked = devConsoleUnlocked,
                             onUnlockDevConsole = { devConsoleUnlocked = true },
                             onBack = { popRoute() },
-                            onOpenLab = { pushRoute(IgonsoRoute.NetworkLab) },
-                            onOpenDevConsole = { pushRoute(IgonsoRoute.DevConsole) },
                         )
                     }
 
-                    IgonsoRoute.ContentFilter -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.ContentFilter -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         ContentFilterScreen(
                             controller = controller,
                             onBack = { popRoute() },
                         )
                     }
 
-                    IgonsoRoute.CommunityToplist -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.CommunityToplist -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         CommunityToplistScreen(
                             controller = controller,
                             onBack = { popRoute() },
@@ -1274,7 +1528,7 @@ fun IgonsoAppRoot(
                         )
                     }
 
-                    is IgonsoRoute.Search -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    is IgonsoRoute.Search -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         SearchScreen(
                             controller = controller,
                             initialKeyword = current.initialKeyword,
@@ -1289,7 +1543,7 @@ fun IgonsoAppRoot(
                             onBack = { popRoute() },
                             onSearchSubmitted = { query, categories, minRating, minPages, maxPages, showExpunged ->
                                 val title = if (query.isNotBlank()) formatTagDisplayTitle(query) else "筛选结果"
-                                pushRoute(
+                                replaceTopRoute(
                                     IgonsoRoute.GalleryList(
                                         title = title,
                                         keyword = query.trim(),
@@ -1302,9 +1556,17 @@ fun IgonsoAppRoot(
                                 )
                             },
                             onImageLookupSubmitted = { sessionId ->
-                                pushRoute(
+                                replaceTopRoute(
                                     IgonsoRoute.GalleryList(
                                         title = "以图搜本结果",
+                                        imageLookupSessionId = sessionId,
+                                    )
+                                )
+                            },
+                            onOpenImageSearchWorkbench = { engine, sessionId ->
+                                pushRoute(
+                                    IgonsoRoute.ImageSearchWorkbench(
+                                        initialEngine = engine.name,
                                         imageLookupSessionId = sessionId,
                                     )
                                 )
@@ -1319,7 +1581,7 @@ fun IgonsoAppRoot(
                         val stateKey = galleryListStateKey(current, depth)
                         key(stateKey) {
                             saveableStateHolder.SaveableStateProvider(key = stateKey) {
-                                Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                                Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                                     GalleryListScreen(
                                         controller = controller,
                                         sessionKey = stateKey,
@@ -1356,6 +1618,14 @@ fun IgonsoAppRoot(
                                         },
                                         onOpenBookmark = { bm -> openQuickSearchBookmark(bm, preferStackedList = true) },
                                         onEditBookmark = { bm -> openEditQuickSearchBookmark(bm) },
+                                        onOpenImageSearchWorkbench = { engine, sid ->
+                                            pushRoute(
+                                                IgonsoRoute.ImageSearchWorkbench(
+                                                    initialEngine = engine.name,
+                                                    imageLookupSessionId = sid,
+                                                )
+                                            )
+                                        },
                                         onOpenLogin = { pushRoute(IgonsoRoute.AccountLogin) },
                                     )
                                 }
@@ -1365,6 +1635,9 @@ fun IgonsoAppRoot(
 
                     is IgonsoRoute.Detail -> {
                         val stateKey = detailStateKey(current, depth)
+                        val coverOrigin = remember(stateKey) {
+                            com.igonso.app.ui.interaction.DetailCoverOriginRegistry.bindForRoute(stateKey, current.gid)
+                        }
                         key(stateKey) {
                             saveableStateHolder.SaveableStateProvider(key = stateKey) {
                                 DetailScreen(
@@ -1372,6 +1645,9 @@ fun IgonsoAppRoot(
                                     gid = current.gid,
                                     token = current.token,
                                     initialCoverUrl = current.coverUrl,
+                                    coverOrigin = coverOrigin,
+                                    hasLiveUnderlyingLayer = (depth == 2),
+                                    onPullProgressChanged = { p -> detailPullProgress.floatValue = p },
                                     onBack = { popRoute() },
                                     onOpenGallery = { nextGid, nextToken, nextCover ->
                                         pushRoute(IgonsoRoute.Detail(nextGid, nextToken, nextCover))
@@ -1437,7 +1713,7 @@ fun IgonsoAppRoot(
                         }
                     }
 
-                    IgonsoRoute.NetworkLab -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.NetworkLab -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         NetworkLabScreen(
                             controller = controller,
                             onBack = { popRoute() },
@@ -1445,7 +1721,7 @@ fun IgonsoAppRoot(
                         )
                     }
 
-                    IgonsoRoute.DevConsole -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.DevConsole -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         DevTestConsoleScreen(
                             controller = controller,
                             onBack = { popRoute() },
@@ -1453,7 +1729,7 @@ fun IgonsoAppRoot(
                         )
                     }
 
-                    IgonsoRoute.AccountLogin -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.AccountLogin -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         AccountLoginScreen(
                             controller = controller,
                             onBack = { popRoute() },
@@ -1461,11 +1737,25 @@ fun IgonsoAppRoot(
                         )
                     }
 
-                    IgonsoRoute.WebLogin -> Box(Modifier.fillMaxSize().systemBarsPadding()) {
+                    IgonsoRoute.WebLogin -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
                         WebLoginScreen(
                             onCookiesExtracted = { raw ->
                                 controller.saveCookieString(raw)
                                 popRoute()
+                            },
+                            onBack = { popRoute() },
+                        )
+                    }
+
+                    is IgonsoRoute.ImageSearchWorkbench -> Box(Modifier.fillMaxSize().background(OledColors.Background).systemBarsPadding()) {
+                        ImageSearchWorkbenchScreen(
+                            initialEngine = ImageSearchEngine.fromNameOrDefault(current.initialEngine),
+                            imageLookupSessionId = current.imageLookupSessionId,
+                            onOpenGallery = { nextGid, nextToken ->
+                                pushRoute(IgonsoRoute.Detail(nextGid, nextToken))
+                            },
+                            onOpenSearchWithQuery = { seed ->
+                                pushRoute(IgonsoRoute.Search(initialKeyword = seed))
                             },
                             onBack = { popRoute() },
                         )
@@ -1475,6 +1765,71 @@ fun IgonsoAppRoot(
 
             // EhViewer-style Clipboard Gallery Link Sniffer Pill (non-intrusive, hidden inside Reader & Lock)
             val clipHint by appVm.clipboardGalleryHint.collectAsState()
+            val pendingUpdate = (updateState as? AppUpdateState.UpdateAvailable)?.release
+                ?.takeIf { it.tagName != dismissedUpdateTag }
+
+            AnimatedVisibility(
+                visible = pendingUpdate != null && clipHint == null && !isLocked &&
+                    currentRoute !is IgonsoRoute.Reader && currentRoute !is IgonsoRoute.About,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = if (currentRoute is IgonsoRoute.MainTabs) 72.dp else 16.dp),
+            ) {
+                pendingUpdate?.let { release ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.NewReleases,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "发现新版本 ${release.tagName}",
+                                    color = OledColors.TextPrimary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "前往「关于与更新」查看日志或下载",
+                                    color = OledColors.TextSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    dismissedUpdateTag = release.tagName
+                                    pushRoute(IgonsoRoute.About)
+                                },
+                            ) {
+                                Text("查看", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                            IconButton(
+                                onClick = { dismissedUpdateTag = release.tagName },
+                                modifier = Modifier.size(30.dp),
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "忽略", tint = OledColors.TextSecondary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
             AnimatedVisibility(
                 visible = clipHint != null && !isLocked && currentRoute !is IgonsoRoute.Reader,
                 enter = fadeIn(tween(180)),
@@ -1653,4 +2008,78 @@ private fun AppLockOverlay(
             }
         }
     }
+}
+
+/**
+ * Isolated bottom navigation overlay so reading scroll-driven [ScrollLinkedChromeState.collapseFraction]
+ * and [androidx.compose.foundation.pager.PagerState.currentPageOffsetFraction] NEVER invalidates
+ * or recomposes the parent `MainTabs` / `HorizontalPager` tree!
+ */
+@Composable
+private fun MainTabsBottomBarOverlay(
+    pagerState: androidx.compose.foundation.pager.PagerState,
+    homeChromeState: ScrollLinkedChromeState,
+    favoritesChromeState: ScrollLinkedChromeState,
+    hideBottomNavBar: Boolean,
+    favSelectionMode: Boolean,
+    navigationBarInset: androidx.compose.ui.unit.Dp,
+    onSelectTab: (MainAppTab) -> Unit,
+    onReselectTab: (MainAppTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val currentTab by remember(pagerState) {
+        androidx.compose.runtime.derivedStateOf { MainAppTab.fromIndex(pagerState.currentPage) }
+    }
+    val showBottomBar = !hideBottomNavBar && !(currentTab == MainAppTab.FAVORITES && favSelectionMode)
+    val bottomBarSlidePx = with(density) { (52.dp + 36.dp + navigationBarInset).toPx() }
+
+    AnimatedVisibility(
+        visible = showBottomBar,
+        enter = fadeIn(tween(160)),
+        exit = fadeOut(tween(120)),
+        modifier = modifier
+            .graphicsLayer {
+                val swipeReveal = (abs(pagerState.currentPageOffsetFraction) * 3f).coerceIn(0f, 1f)
+                val activeCollapse = when (MainAppTab.fromIndex(pagerState.currentPage)) {
+                    MainAppTab.EXPLORE -> homeChromeState.collapseFraction * (1f - swipeReveal)
+                    MainAppTab.FAVORITES -> favoritesChromeState.collapseFraction * (1f - swipeReveal)
+                    MainAppTab.USER -> 0f
+                }
+                translationY = activeCollapse * bottomBarSlidePx
+                alpha = (1f - activeCollapse * 0.78f).coerceIn(0f, 1f)
+            },
+    ) {
+        val livePagerPos = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+            .coerceIn(0f, MainAppTab.ordered.lastIndex.toFloat())
+        BorderlessFeatheredBottomBar(
+            selectedTab = currentTab,
+            pagerPosition = livePagerPos,
+            navigationBarInset = navigationBarInset,
+            onTabSelected = onSelectTab,
+            onActiveTabReselected = { onReselectTab(currentTab) },
+        )
+    }
+}
+
+/**
+ * Isolated radial dial host so collecting `controller.browse` and `controller.quickSearchBookmarks`
+ * never triggers recomposition of `MainTabs` or sibling tabs when list data updates.
+ */
+@Composable
+private fun MainTabsRadialDialHost(
+    controller: IgonsoController,
+    dialState: com.igonso.app.ui.components.HomeArcDialState,
+    onAction: (HomeDialAction) -> Unit,
+) {
+    val browseState by controller.browse.collectAsState()
+    val quickSearchBookmarks by controller.quickSearchBookmarks.collectAsState()
+    HomeArcRadialWheelOverlay(
+        state = dialState,
+        browseState = browseState,
+        bookmarks = quickSearchBookmarks,
+        translator = controller.engine.tagTranslator,
+        onAction = onAction,
+        modifier = Modifier.fillMaxSize(),
+    )
 }

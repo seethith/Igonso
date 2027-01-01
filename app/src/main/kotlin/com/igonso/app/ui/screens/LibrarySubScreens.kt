@@ -85,8 +85,8 @@ import com.igonso.app.data.ReadHistoryEntry
 import com.igonso.app.ui.components.HitonseeBorderlessFilterTab
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import com.igonso.app.ui.components.HitonseeLazyGridFastScrollOverlay
-import com.igonso.app.ui.components.rememberSubpixelGridScroll
-import com.igonso.app.ui.components.subpixelGridItem
+import androidx.compose.runtime.CompositionLocalProvider
+import com.igonso.app.ui.interaction.LocalGridScrolling
 import com.igonso.app.ui.components.HitonseeSectionCard
 import com.igonso.app.ui.components.HitonseeTagChip
 import com.igonso.app.ui.components.HitonseeTopBar
@@ -898,28 +898,28 @@ fun HistoryScreen(
         } else {
             val cols = rememberGalleryGridColumns(uiPrefs.gridColumnsHistory)
             val historyGridState = rememberLazyGridState()
-            val historySubpixel = rememberSubpixelGridScroll(historyGridState, cols)
+            val isHistoryScrolling = remember(historyGridState) { { historyGridState.isScrollInProgress } }
             Box(modifier = Modifier.fillMaxSize()) {
-                LazyVerticalGrid(
-                    state = historyGridState,
-                    columns = GridCells.Fixed(cols),
-                    contentPadding = PaddingValues(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .nestedScroll(historySubpixel),
-                ) {
-                    items(filtered, key = { it.gid }) { entry ->
-                        IgonsoGalleryCard(
-                            engine = controller.engine,
-                            summary = entry.toSummary(),
-                            progressPage = entry.lastPage,
-                            isDownloaded = entry.gid in downloadedGids,
-                            onClick = { onOpenDetail(entry.gid, entry.token, entry.coverUrl) },
-                            onLongClick = { deleteTarget = entry },
-                            modifier = Modifier.subpixelGridItem(historySubpixel),
-                        )
+                CompositionLocalProvider(LocalGridScrolling provides isHistoryScrolling) {
+                    LazyVerticalGrid(
+                        state = historyGridState,
+                        columns = GridCells.Fixed(cols),
+                        contentPadding = PaddingValues(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(filtered, key = { it.gid }, contentType = { "gallery_card" }) { entry ->
+                            IgonsoGalleryCard(
+                                engine = controller.engine,
+                                summary = entry.toSummary(),
+                                progressPage = entry.lastPage,
+                                isDownloaded = entry.gid in downloadedGids,
+                                columns = cols,
+                                onClick = { onOpenDetail(entry.gid, entry.token, entry.coverUrl) },
+                                onLongClick = { deleteTarget = entry },
+                            )
+                        }
                     }
                 }
                 HitonseeLazyGridFastScrollOverlay(

@@ -115,6 +115,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
@@ -133,6 +134,7 @@ import com.igonso.app.ui.components.HitonseeBottomSheet
 import com.igonso.app.ui.components.HitonseeDivider
 import com.igonso.app.ui.components.igonsoTextFieldColors
 import com.igonso.app.ui.components.rememberFavoritePulse
+import com.igonso.app.ui.interaction.SilkFeatheredGradients
 import com.igonso.app.ui.screens.EhAsyncBitmapImage
 import com.igonso.app.ui.screens.GalleryListSessionRegistry
 import com.igonso.app.ui.screens.ImageLookupRequestPayload
@@ -344,24 +346,20 @@ internal fun BoxScope.ReaderTopGlassHud(
 ) {
     val favPulse = rememberFavoritePulse()
     val haptic = LocalHapticFeedback.current
-    val topFeather = remember {
-        Brush.verticalGradient(
-            0.0f to Color.Black.copy(alpha = 0.94f),
-            0.78f to Color.Black.copy(alpha = 0.80f),
-            1.0f to Color.Transparent,
-        )
-    }
+    val density = LocalDensity.current
+    val opticalSlidePx = with(density) { 8.dp.roundToPx() }
+    val topFeather = remember { SilkFeatheredGradients.readerTopSilkFeather() }
 
     AnimatedVisibility(
         visible = state.showHud,
         enter = slideInVertically(
-            initialOffsetY = { -it },
-            animationSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
-        ) + fadeIn(tween(170)),
+            initialOffsetY = { -opticalSlidePx },
+            animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
         exit = slideOutVertically(
-            targetOffsetY = { -it },
-            animationSpec = tween(durationMillis = 175, easing = FastOutSlowInEasing),
-        ) + fadeOut(tween(150)),
+            targetOffsetY = { -opticalSlidePx },
+            animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        ) + fadeOut(tween(140, easing = FastOutSlowInEasing)),
         modifier = Modifier.align(Alignment.TopCenter),
     ) {
         Box(
@@ -399,25 +397,23 @@ internal fun BoxScope.ReaderTopGlassHud(
                     Text(
                         text = state.title.ifBlank { "阅读" },
                         color = Color.White.copy(alpha = 0.95f),
-                        fontSize = 14.5.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     val res = state.currentPageState.result
-                    val isOrigin = state.currentPageState.isOriginQuality
-                    val sub = if (uiPrefs.showReaderTelemetry && res != null) {
-                        "${state.currentPage} / $totalPages · ${if (isOrigin) "原图" else if (res.fromDiskCache) "DISK" else if (res.resolvedViaShowpage) "JSON" else "HTML"} · ${res.totalMs}ms · ${res.hathNode.substringBefore(".hath.network")}"
-                    } else {
-                        "${state.currentPage} / $totalPages"
+                    if (uiPrefs.showReaderTelemetry && res != null) {
+                        val isOrigin = state.currentPageState.isOriginQuality
+                        val telemetry = "${if (isOrigin) "原图" else if (res.fromDiskCache) "DISK" else if (res.resolvedViaShowpage) "JSON" else "HTML"} · ${res.totalMs}ms · ${res.hathNode.substringBefore(".hath.network")}"
+                        Text(
+                            text = telemetry,
+                            color = Color.White.copy(alpha = 0.56f),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    Text(
-                        text = sub,
-                        color = Color.White.copy(alpha = 0.56f),
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
                 if (!state.isOfflineSession) {
                     val isFav = state.favoriteSlot != null
@@ -515,24 +511,21 @@ internal fun BoxScope.ReaderBottomScrubberHud(
         label = "reader-scrub-bubble-tilt",
     )
 
-    val bottomFeather = remember {
-        Brush.verticalGradient(
-            0.0f to Color.Transparent,
-            0.22f to Color.Black.copy(alpha = 0.86f),
-            1.0f to Color.Black.copy(alpha = 0.97f),
-        )
-    }
+    val density = LocalDensity.current
+    val opticalSlidePx = with(density) { 8.dp.roundToPx() }
+    val trackSideInsetPx = with(density) { 28.dp.toPx() }
+    val bottomFeather = remember { SilkFeatheredGradients.readerBottomSilkFeather() }
 
     AnimatedVisibility(
         visible = state.showHud,
         enter = slideInVertically(
-            initialOffsetY = { it },
-            animationSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
-        ) + fadeIn(tween(170)),
+            initialOffsetY = { opticalSlidePx },
+            animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
         exit = slideOutVertically(
-            targetOffsetY = { it },
-            animationSpec = tween(durationMillis = 175, easing = FastOutSlowInEasing),
-        ) + fadeOut(tween(150)),
+            targetOffsetY = { opticalSlidePx },
+            animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        ) + fadeOut(tween(140, easing = FastOutSlowInEasing)),
         modifier = Modifier.align(Alignment.BottomCenter),
     ) {
         Column(
@@ -546,18 +539,17 @@ internal fun BoxScope.ReaderBottomScrubberHud(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Finger-tracking tilted 6dp floating page indicator bubble (1:1 Hitonsee!)
+            // Finger-tracking tilted 6dp floating page indicator bubble (aligned to centered track)
             Box(
                 modifier = Modifier
-                    .widthIn(max = 640.dp)
+                    .widthIn(max = 560.dp)
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp)
                     .onSizeChanged { containerWidthPx = it.width },
             ) {
                 val targetBubbleOffsetX = if (containerWidthPx > 0 && bubbleWidthPx > 0) {
-                    val trackInset = (containerWidthPx * 0.04f).coerceAtMost(24f)
-                    val usable = (containerWidthPx - trackInset * 2f).coerceAtLeast(1f)
-                    val center = trackInset + usable * scrubFraction.coerceIn(0f, 1f)
+                    val usable = (containerWidthPx - trackSideInsetPx * 2f).coerceAtLeast(1f)
+                    val center = trackSideInsetPx + usable * scrubFraction.coerceIn(0f, 1f)
                     (center - bubbleWidthPx / 2f)
                         .coerceIn(0f, (containerWidthPx - bubbleWidthPx).coerceAtLeast(0).toFloat())
                 } else 0f
@@ -677,7 +669,8 @@ internal fun BoxScope.ReaderBottomScrubberHud(
                         }
                     }
 
-                    // 1:1 Hitonsee Live-Scrub PageProgressBar
+                    // 1:1 Hitonsee v1.4.0 Centered & Narrowed Live-Scrub PageProgressBar
+                    // (keeps thumb comfortably inset from system left/right edge-back zones!)
                     HitonseeLivePageProgressBar(
                         currentIndex = (safePage - 1).coerceAtLeast(0),
                         pageCount = totalPages,
@@ -690,7 +683,10 @@ internal fun BoxScope.ReaderBottomScrubberHud(
                                 scrubFraction = visualFrac
                             }
                         },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .widthIn(max = 560.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 28.dp),
                     )
 
                     // 1:1 Hitonsee 3 Pure Naked Icons Row (ZERO text clutter!)
@@ -1262,6 +1258,7 @@ internal fun ReaderPageContextSheet(
                                     bytes = bytes,
                                     fileName = name,
                                     useSimilarity = true,
+                                    showExpunged = true,
                                 )
                             )
                             onReverseImageSearchSession(sid)

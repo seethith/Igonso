@@ -104,6 +104,8 @@ internal class DetailDelegate(
             _detail.value = DetailUiState(requestedGid = gid, isLoading = true, fallbackCoverUrl = fallbackCoverUrl)
             runCatching { engine.apiClient.fetchGalleryDetail(gid, token, previewPage = 0, forceRefresh = forceRefresh) }
                 .onSuccess { detail ->
+                    // Cache full tags immediately so list screens never miss tags omitted by dm_e HTML
+                    engine.cacheCompleteGalleryTags(detail)
                     // Zero-quota metadata-only prewarm (never wastes Page 1 Image Limits before user opens reader)
                     engine.readerPipeline.prewarmFromDetail(detail, prefetchFirstPageImage = false)
                     val perPage = detail.previewsPerPage.coerceAtLeast(detail.pageTokens.size.coerceAtLeast(20))

@@ -1,10 +1,12 @@
 package com.igonso.app.ui.theme
 
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
@@ -13,6 +15,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import com.igonso.app.ui.interaction.PressFeedbackIndication
+import com.igonso.app.ui.interaction.ProvideScrollEdgeFeedback
 
 /**
  * 1:1 Hitonsee 5-preset OLED dark palette system (Linear, Vercel, Raycast, Dracula, Catppuccin).
@@ -180,12 +184,18 @@ fun IgonsoTheme(
             surfaceContainerHighest = OledColors.SurfaceHighest,
         )
     }
-    CompositionLocalProvider(LocalIgonsoPalette provides palette) {
-        MaterialTheme(
-            colorScheme = scheme,
-            typography = IgonsoTypography,
-            shapes = IgonsoShapes,
-            content = content,
-        )
+    val pressIndication = remember { PressFeedbackIndication(ripple()) }
+    CompositionLocalProvider(
+        LocalIgonsoPalette provides palette,
+        LocalIndication provides pressIndication,
+    ) {
+        ProvideScrollEdgeFeedback {
+            MaterialTheme(
+                colorScheme = scheme,
+                typography = IgonsoTypography,
+                shapes = IgonsoShapes,
+                content = content,
+            )
+        }
     }
 }

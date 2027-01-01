@@ -5,12 +5,14 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -41,19 +43,18 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
-import androidx.compose.material.icons.rounded.Style
-import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,11 +71,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -86,6 +89,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -94,6 +98,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.igonso.app.LocalRequestNotificationPermission
@@ -102,9 +107,12 @@ import com.igonso.app.ui.components.HitonseeBorderlessFilterTab
 import com.igonso.app.ui.components.HitonseeBottomSheet
 import com.igonso.app.ui.components.HitonseeDivider
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import com.igonso.app.ui.components.FavoritesVisualFolderDeckOverlay
 import com.igonso.app.ui.components.HitonseeLazyGridFastScrollOverlay
-import com.igonso.app.ui.components.rememberSubpixelGridScroll
-import com.igonso.app.ui.components.subpixelGridItem
+import com.igonso.app.ui.interaction.LocalGridScrolling
+import com.igonso.app.ui.interaction.ScrollLinkedChromeState
+import com.igonso.app.ui.interaction.SilkFeatheredGradients
+import com.igonso.app.ui.interaction.rememberScrollLinkedChromeConnection
 import com.igonso.app.ui.components.HitonseePullToRefreshBox
 import com.igonso.app.ui.components.HitonseeSectionCard
 import com.igonso.app.ui.components.HitonseeTagChip
@@ -124,15 +132,12 @@ private enum class FavFilterMode(val label: String) {
     NOT("排除选中"),
 }
 
-private enum class FavoritesPageMode {
-    FAVORITES,
-    WATCHED,
-}
-
 /**
- * 1:1 Hitonsee Tab 2 (`收藏`) — Cloud Favorites + Watched Subscriptions (`关注`):
- * - Left: `[全部收藏 ▾ 数量]` + right next to it `关注` (editorial toggle)
- * - Right: Search + Multi-tag Filter (Refresh button removed — pull-to-refresh handles refresh!)
+ * 1:1 Hitonsee v1.4.0 Tab 2 (`收藏`):
+ * - True edge-to-edge full-bleed poster grid underneath an 8-stop silk top bar (zero top dead black bar!)
+ * - Left: `[color dot + folder name + muted count + rotating ▾]` -> opens frameless 3-cover spring Album Deck
+ * - Middle: Transparent blank tap zone -> inline frameless search with 0.75dp bottom hairline
+ * - Right: ONLY naked `🔍` + naked `FilterList` (selection mode puts `全选 / 下载 / 移至分组 / 取消收藏` right in the top bar!)
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -141,12 +146,13 @@ fun FavoritesScreen(
     scrollToTopNonce: Int = 0,
     onOpenDetail: (Long, String, String) -> Unit,
     onOpenLogin: () -> Unit,
+    statusBarInset: Dp = 0.dp,
     bottomPaddingDp: Int = 78,
     onSelectionModeChanged: (Boolean) -> Unit = {},
+    chromeState: ScrollLinkedChromeState? = null,
+    onDeckExpandedChanged: (Boolean) -> Unit = {},
 ) {
     val favState by controller.favorites.collectAsState()
-    val watchedState by controller.watched.collectAsState()
-    val myTagsState by controller.myTags.collectAsState()
     val labState by controller.lab.collectAsState()
     val uiPrefs by controller.uiPrefs.collectAsState()
     val history by controller.readHistory.collectAsState()
@@ -156,14 +162,40 @@ fun FavoritesScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val resolvedCols = rememberGalleryGridColumns(uiPrefs.gridColumnsFavorites)
 
-    var pageMode by rememberSaveable { mutableStateOf(FavoritesPageMode.FAVORITES) }
     var favSearchText by remember(favState.keyword) { mutableStateOf(favState.keyword) }
     var searchExpanded by remember { mutableStateOf(false) }
     var folderMenuExpanded by remember { mutableStateOf(false) }
+    val folderCoversBySlot = remember { mutableStateMapOf<Int, List<String>>() }
+    var allFavPreviewCovers by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(favState.items, favState.selectedSlot) {
+        if (favState.items.isNotEmpty()) {
+            if (favState.selectedSlot == null) {
+                allFavPreviewCovers = favState.items.map { it.coverUrl }.filter { it.isNotBlank() }.take(3)
+                favState.items.groupBy { it.favoriteSlot }.forEach { (slot, list) ->
+                    if (slot != null) {
+                        val urls = list.map { it.coverUrl }.filter { it.isNotBlank() }.take(3)
+                        if (urls.isNotEmpty()) folderCoversBySlot[slot] = urls
+                    }
+                }
+            } else {
+                val urls = favState.items.map { it.coverUrl }.filter { it.isNotBlank() }.take(3)
+                if (urls.isNotEmpty()) folderCoversBySlot[favState.selectedSlot!!] = urls
+            }
+        }
+    }
+
+    LaunchedEffect(folderMenuExpanded) {
+        onDeckExpandedChanged(folderMenuExpanded)
+        if (folderMenuExpanded) chromeState?.reveal(animate = true)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onDeckExpandedChanged(false) }
+    }
 
     // Multi-select batch mode for Cloud Favorites
     var selectedFavGids by remember { mutableStateOf<Set<Long>>(emptySet()) }
-    val inSelectionMode = pageMode == FavoritesPageMode.FAVORITES && selectedFavGids.isNotEmpty()
+    val inSelectionMode = selectedFavGids.isNotEmpty()
     var showBatchMoveSheet by remember { mutableStateOf(false) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
 
@@ -173,12 +205,18 @@ fun FavoritesScreen(
     DisposableEffect(Unit) {
         onDispose { onSelectionModeChanged(false) }
     }
-    BackHandler(enabled = inSelectionMode) {
-        selectedFavGids = emptySet()
+    BackHandler(enabled = inSelectionMode || searchExpanded) {
+        if (inSelectionMode) {
+            selectedFavGids = emptySet()
+        } else if (searchExpanded) {
+            keyboard?.hide()
+            searchExpanded = false
+            if (favSearchText.isNotEmpty()) {
+                favSearchText = ""
+                controller.refreshFavorites(favState.selectedSlot, "")
+            }
+        }
     }
-
-    // Official E-Hentai My Tags sheet (in Watched mode)
-    var showMyTagsSheet by remember { mutableStateOf(false) }
 
     var showFilterSheet by remember { mutableStateOf(false) }
     var filterMode by remember { mutableStateOf(FavFilterMode.AND) }
@@ -186,7 +224,6 @@ fun FavoritesScreen(
     var selectedFilterUploaders by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val favGridState = rememberLazyGridState()
-    val watchedGridState = rememberLazyGridState()
     val progressByGid = remember(history) { history.associate { it.gid to it.lastPage } }
     val downloadedGids = remember(downloadTasks) {
         downloadTasks.filter { it.status == DownloadStatus.COMPLETED }.mapTo(HashSet()) { it.gid }
@@ -194,25 +231,13 @@ fun FavoritesScreen(
 
     LaunchedEffect(scrollToTopNonce) {
         if (scrollToTopNonce > 0) {
-            if (pageMode == FavoritesPageMode.WATCHED) {
-                watchedGridState.animateScrollToItem(0)
-            } else {
-                favGridState.animateScrollToItem(0)
-            }
+            favGridState.animateScrollToItem(0)
         }
     }
 
     LaunchedEffect(labState.authCookie.isLoggedIn) {
         if (labState.authCookie.isLoggedIn && favState.items.isEmpty() && !favState.isLoading && favState.error.isBlank()) {
             controller.refreshFavorites()
-        }
-    }
-
-    LaunchedEffect(pageMode, labState.authCookie.isLoggedIn) {
-        if (pageMode == FavoritesPageMode.WATCHED && labState.authCookie.isLoggedIn &&
-            !watchedState.hasLoadedOnce && !watchedState.isLoading && watchedState.items.isEmpty()
-        ) {
-            controller.refreshWatched()
         }
     }
 
@@ -226,20 +251,6 @@ fun FavoritesScreen(
             .collect { nearEnd ->
                 if (nearEnd && favState.nextCursor != null && favState.loadMoreError.isBlank()) {
                     controller.loadMoreFavorites()
-                }
-            }
-    }
-
-    LaunchedEffect(watchedGridState, watchedState.items.size, watchedState.nextCursor, watchedState.loadMoreError) {
-        snapshotFlow {
-            val lastVisible = watchedGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            val total = watchedGridState.layoutInfo.totalItemsCount
-            total > 0 && lastVisible >= total - 6
-        }
-            .distinctUntilChanged()
-            .collect { nearEnd ->
-                if (nearEnd && watchedState.nextCursor != null && watchedState.loadMoreError.isBlank()) {
-                    controller.loadMoreWatched()
                 }
             }
     }
@@ -264,7 +275,7 @@ fun FavoritesScreen(
         favState.selectedSlot?.let { slot -> favState.folders.firstOrNull { it.slot == slot } }
     }
     val totalFolderCount = remember(favState.folders) { favState.folders.sumOf { it.count } }
-    val folderTitle = selectedFolder?.name ?: "全部收藏"
+    val folderTitle = selectedFolder?.name ?: "我的收藏"
     val folderCountText = when {
         selectedFolder != null && selectedFolder.count > 0 -> "${selectedFolder.count}"
         selectedFolder == null && totalFolderCount > 0 -> "$totalFolderCount"
@@ -274,20 +285,26 @@ fun FavoritesScreen(
 
     val bgColor = MaterialTheme.colorScheme.background
     val density = LocalDensity.current
-    var topOverlayHeightPx by remember { mutableIntStateOf(0) }
-    val topOverlayHeightDp = if (topOverlayHeightPx > 0) {
-        with(density) { topOverlayHeightPx.toDp() }
-    } else 64.dp
+    val topBarContentHeight = 56.dp
+    val topFeatherTail = 24.dp
+    val favTopContentPadding = statusBarInset + topBarContentHeight
+    val topBarTotalHeight = statusBarInset + topBarContentHeight + topFeatherTail
+    val topBarTotalPx = with(density) { topBarTotalHeight.toPx() }
 
-    val topFeather = remember(bgColor) {
-        Brush.verticalGradient(
-            0.0f to bgColor.copy(alpha = 0.98f),
-            0.76f to bgColor.copy(alpha = 0.90f),
-            1.0f to Color.Transparent,
-        )
+    val topFeather = remember(bgColor) { SilkFeatheredGradients.topSilkFeather(bgColor) }
+    val favChromeConn = rememberScrollLinkedChromeConnection(
+        chromeState = chromeState,
+        travelPx = topBarTotalPx,
+        canCollapse = {
+            !folderMenuExpanded && !inSelectionMode && !searchExpanded &&
+                (favGridState.firstVisibleItemIndex > 0 || favGridState.firstVisibleItemScrollOffset > 24)
+        },
+    )
+    LaunchedEffect(inSelectionMode, searchExpanded) {
+        chromeState?.reveal(animate = true)
     }
 
-    // Hitonsee Box-Overlay layout: covers scroll smoothly underneath the feathered top bar!
+    // True Edge-to-Edge Hitonsee Box-Overlay layout: covers scroll all the way behind the status bar!
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -297,130 +314,16 @@ fun FavoritesScreen(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .padding(top = topOverlayHeightDp, bottom = bottomPaddingDp.dp),
+                    .padding(top = favTopContentPadding, bottom = bottomPaddingDp.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 CleanEmptyBlock(
                     icon = Icons.Rounded.Person,
-                    title = if (pageMode == FavoritesPageMode.WATCHED) "登录后开启「关注订阅」" else "登录同步云端收藏夹",
-                    subtitle = if (pageMode == FavoritesPageMode.WATCHED) {
-                        "同步你在 E-Hentai 订阅的画师、社团与标签更新"
-                    } else {
-                        "同步你在 E-Hentai 的 10 个云端收藏夹与阅读备注"
-                    },
+                    title = "登录同步云端收藏夹",
+                    subtitle = "同步你在 E-Hentai 的 10 个云端收藏夹与阅读备注",
                 ) {
                     Button(onClick = onOpenLogin, shape = RoundedCornerShape(10.dp)) {
                         Text("去登录账号", fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        } else if (pageMode == FavoritesPageMode.WATCHED) {
-            val cols = resolvedCols
-            HitonseePullToRefreshBox(
-                isRefreshing = watchedState.isLoading && watchedState.items.isNotEmpty(),
-                isError = watchedState.error.isNotBlank(),
-                onRefresh = { controller.refreshWatched() },
-                indicatorTopPadding = topOverlayHeightDp,
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                when {
-                    watchedState.isLoading && watchedState.items.isEmpty() -> {
-                        IgonsoGallerySkeletonGrid(
-                            columns = cols,
-                            topPaddingDp = topOverlayHeightDp.value.toInt(),
-                            bottomPaddingDp = bottomPaddingDp,
-                        )
-                    }
-                    watchedState.error.isNotBlank() && watchedState.items.isEmpty() -> {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(top = topOverlayHeightDp, bottom = bottomPaddingDp.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            CleanEmptyBlock(
-                                icon = Icons.Rounded.Visibility,
-                                title = "关注订阅加载失败",
-                                subtitle = watchedState.error,
-                                iconTint = OledColors.Danger,
-                            ) {
-                                Button(onClick = { controller.refreshWatched() }, shape = RoundedCornerShape(10.dp)) {
-                                    Text("重试")
-                                }
-                            }
-                        }
-                    }
-                    watchedState.items.isEmpty() -> {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(top = topOverlayHeightDp, bottom = bottomPaddingDp.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            CleanEmptyBlock(
-                                icon = Icons.Rounded.Visibility,
-                                title = "关注列表暂无更新",
-                                subtitle = "在 E-Hentai 官网「My Tags」订阅画师或标签后，最新画廊会自动汇总于此",
-                            )
-                        }
-                    }
-                    else -> {
-                        val watchedSubpixel = rememberSubpixelGridScroll(watchedGridState, cols)
-                        LazyVerticalGrid(
-                            state = watchedGridState,
-                            columns = GridCells.Fixed(cols),
-                            contentPadding = PaddingValues(
-                                start = 10.dp,
-                                end = 10.dp,
-                                top = topOverlayHeightDp,
-                                bottom = bottomPaddingDp.dp,
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .nestedScroll(watchedSubpixel),
-                        ) {
-                            items(watchedState.items, key = { it.gid }) { g ->
-                                IgonsoGalleryCard(
-                                    engine = controller.engine,
-                                    summary = g,
-                                    progressPage = progressByGid[g.gid],
-                                    isDownloaded = g.gid in downloadedGids,
-                                    onClick = { onOpenDetail(g.gid, g.token, g.coverUrl) },
-                                    modifier = Modifier.subpixelGridItem(watchedSubpixel),
-                                )
-                            }
-                            if (watchedState.isLoadingMore) {
-                                item(span = { GridItemSpan(cols) }) {
-                                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                                    }
-                                }
-                            } else if (watchedState.loadMoreError.isNotBlank()) {
-                                item(span = { GridItemSpan(cols) }) {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text("加载更多失败：${watchedState.loadMoreError}", color = OledColors.Danger, fontSize = 11.sp)
-                                        OutlinedButton(onClick = { controller.loadMoreWatched() }, shape = RoundedCornerShape(10.dp)) {
-                                            Text("重试下一页", fontSize = 12.sp)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        HitonseeLazyGridFastScrollOverlay(
-                            gridState = watchedGridState,
-                            itemCount = watchedState.items.size,
-                            columns = cols,
-                            topPadding = topOverlayHeightDp,
-                            bottomPadding = bottomPaddingDp.dp,
-                        )
                     }
                 }
             }
@@ -430,14 +333,14 @@ fun FavoritesScreen(
                 isRefreshing = favState.isLoading && favState.items.isNotEmpty(),
                 isError = favState.error.isNotBlank(),
                 onRefresh = { controller.refreshFavorites(favState.selectedSlot, favSearchText) },
-                indicatorTopPadding = topOverlayHeightDp,
+                indicatorTopPadding = favTopContentPadding,
                 modifier = Modifier.fillMaxSize(),
             ) {
                 when {
                     favState.isLoading && favState.items.isEmpty() -> {
                         IgonsoGallerySkeletonGrid(
                             columns = cols,
-                            topPaddingDp = topOverlayHeightDp.value.toInt(),
+                            topPaddingDp = favTopContentPadding.value.toInt(),
                             bottomPaddingDp = bottomPaddingDp,
                         )
                     }
@@ -446,7 +349,7 @@ fun FavoritesScreen(
                             Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
-                                .padding(top = topOverlayHeightDp, bottom = bottomPaddingDp.dp),
+                                .padding(top = favTopContentPadding, bottom = bottomPaddingDp.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             CleanEmptyBlock(
@@ -466,7 +369,7 @@ fun FavoritesScreen(
                             Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
-                                .padding(top = topOverlayHeightDp, bottom = bottomPaddingDp.dp),
+                                .padding(top = favTopContentPadding, bottom = bottomPaddingDp.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             CleanEmptyBlock(
@@ -483,68 +386,70 @@ fun FavoritesScreen(
                         }
                     }
                     else -> {
-                        val favSubpixel = rememberSubpixelGridScroll(favGridState, cols)
-                        LazyVerticalGrid(
-                            state = favGridState,
-                            columns = GridCells.Fixed(cols),
-                            contentPadding = PaddingValues(
-                                start = 10.dp,
-                                end = 10.dp,
-                                top = topOverlayHeightDp,
-                                bottom = bottomPaddingDp.dp,
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .nestedScroll(favSubpixel),
-                        ) {
-                            items(filteredFavItems, key = { it.gid }) { g ->
-                                val isSelected = g.gid in selectedFavGids
-                                IgonsoGalleryCard(
-                                    engine = controller.engine,
-                                    summary = g,
-                                    progressPage = progressByGid[g.gid],
-                                    isDownloaded = g.gid in downloadedGids,
-                                    selectionMode = inSelectionMode,
-                                    isSelected = isSelected,
-                                    onClick = {
-                                        if (inSelectionMode) {
+                        val isFavScrolling = remember(favGridState) { { favGridState.isScrollInProgress } }
+                        CompositionLocalProvider(LocalGridScrolling provides isFavScrolling) {
+                            LazyVerticalGrid(
+                                state = favGridState,
+                                columns = GridCells.Fixed(cols),
+                                contentPadding = PaddingValues(
+                                    start = 10.dp,
+                                    end = 10.dp,
+                                    top = favTopContentPadding,
+                                    bottom = bottomPaddingDp.dp,
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .nestedScroll(favChromeConn),
+                            ) {
+                                items(filteredFavItems, key = { it.gid }, contentType = { "gallery_card" }) { g ->
+                                    val isSelected = g.gid in selectedFavGids
+                                    IgonsoGalleryCard(
+                                        engine = controller.engine,
+                                        summary = g,
+                                        progressPage = progressByGid[g.gid],
+                                        isDownloaded = g.gid in downloadedGids,
+                                        selectionMode = inSelectionMode,
+                                        isSelected = isSelected,
+                                        columns = cols,
+                                        onClick = {
+                                            if (inSelectionMode) {
+                                                selectedFavGids = if (isSelected) selectedFavGids - g.gid else selectedFavGids + g.gid
+                                            } else {
+                                                onOpenDetail(g.gid, g.token, g.coverUrl)
+                                            }
+                                        },
+                                        onLongClick = {
                                             selectedFavGids = if (isSelected) selectedFavGids - g.gid else selectedFavGids + g.gid
-                                        } else {
-                                            onOpenDetail(g.gid, g.token, g.coverUrl)
-                                        }
-                                    },
-                                    onLongClick = {
-                                        selectedFavGids = if (isSelected) selectedFavGids - g.gid else selectedFavGids + g.gid
-                                    },
-                                    modifier = Modifier.subpixelGridItem(favSubpixel),
-                                )
-                            }
-                            if (favState.isLoadingMore) {
-                                item(span = { GridItemSpan(cols) }) {
-                                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                                    }
+                                        },
+                                    )
                                 }
-                            } else if (favState.loadMoreError.isNotBlank()) {
-                                item(span = { GridItemSpan(cols) }) {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text("加载更多失败：${favState.loadMoreError}", color = OledColors.Danger, fontSize = 11.sp)
-                                        OutlinedButton(onClick = { controller.loadMoreFavorites() }, shape = RoundedCornerShape(10.dp)) {
-                                            Text("重试下一页", fontSize = 12.sp)
+                                if (favState.isLoadingMore) {
+                                    item(span = { GridItemSpan(cols) }) {
+                                        Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                                         }
                                     }
-                                }
-                            } else if (activeFilterCount > 0 && favState.nextCursor != null) {
-                                item(span = { GridItemSpan(cols) }) {
-                                    Box(Modifier.fillMaxWidth().padding(10.dp), contentAlignment = Alignment.Center) {
-                                        OutlinedButton(onClick = { controller.loadMoreFavorites() }, shape = RoundedCornerShape(10.dp)) {
-                                            Text("加载更多收藏继续筛选", fontSize = 12.sp)
+                                } else if (favState.loadMoreError.isNotBlank()) {
+                                    item(span = { GridItemSpan(cols) }) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text("加载更多失败：${favState.loadMoreError}", color = OledColors.Danger, fontSize = 11.sp)
+                                            OutlinedButton(onClick = { controller.loadMoreFavorites() }, shape = RoundedCornerShape(10.dp)) {
+                                                Text("重试下一页", fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                } else if (activeFilterCount > 0 && favState.nextCursor != null) {
+                                    item(span = { GridItemSpan(cols) }) {
+                                        Box(Modifier.fillMaxWidth().padding(10.dp), contentAlignment = Alignment.Center) {
+                                            OutlinedButton(onClick = { controller.loadMoreFavorites() }, shape = RoundedCornerShape(10.dp)) {
+                                                Text("加载更多收藏继续筛选", fontSize = 12.sp)
+                                            }
                                         }
                                     }
                                 }
@@ -554,431 +459,364 @@ fun FavoritesScreen(
                             gridState = favGridState,
                             itemCount = filteredFavItems.size,
                             columns = cols,
-                            topPadding = topOverlayHeightDp,
-                            bottomPadding = (if (inSelectionMode) 76 else bottomPaddingDp).dp,
+                            topPadding = favTopContentPadding,
+                            bottomPadding = bottomPaddingDp.dp,
                         )
                     }
                 }
             }
         }
 
-        // Batch Multi-Select Bottom Action Bar (replaces bottom nav cleanly near bottom edge)
-        AnimatedVisibility(
-            visible = inSelectionMode,
-            enter = fadeIn(tween(140)) + slideInVertically(tween(180)) { it / 2 },
-            exit = fadeOut(tween(120)) + slideOutVertically(tween(140)) { it / 2 },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-        ) {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shadowElevation = 8.dp,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(onClick = { showBatchMoveSheet = true }) {
-                        Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("移至分组", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    TextButton(
-                        onClick = {
-                            val chosen = filteredFavItems.filter { it.gid in selectedFavGids }
-                            selectedFavGids = emptySet()
-                            requestNotifPermission()
-                            Toast.makeText(context, "正在将 ${chosen.size} 本加入离线队列...", Toast.LENGTH_SHORT).show()
-                            controller.batchEnqueueDownloads(chosen) { _, msg ->
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                    ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("批量下载", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    TextButton(onClick = { showBatchDeleteConfirm = true }) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = OledColors.Danger, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("取消收藏", color = OledColors.Danger, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        }
+        // Frameless Album-Sleeve Folder Deck Overlay (1:1 Hitonsee v1.4.0)
+        FavoritesVisualFolderDeckOverlay(
+            engine = controller.engine,
+            expanded = folderMenuExpanded && labState.authCookie.isLoggedIn && !inSelectionMode,
+            topBarBottomOffset = favTopContentPadding,
+            selectedSlot = favState.selectedSlot,
+            folders = favState.folders,
+            totalCount = totalFolderCount,
+            allCoverUrls = allFavPreviewCovers,
+            coverUrlsBySlot = folderCoversBySlot,
+            sortOrder = favState.sortOrder,
+            onSelectSortOrder = { order -> controller.setFavoritesSortOrder(order) },
+            onSelectSlot = { slot ->
+                resetLocalFavFilters()
+                controller.refreshFavorites(slot, favSearchText)
+            },
+            onDismiss = { folderMenuExpanded = false },
+            modifier = Modifier.fillMaxSize(),
+        )
 
-        // Top Feathered Overlay Header (FavoritesToolbar + optional filter/error banners)
+        // 1:1 Hitonsee v1.4.0 Frameless Silk Top Bar (NORMAL / SEARCH / SELECTION all cleanly in top bar!)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
+                .graphicsLayer {
+                    val collapse = if (folderMenuExpanded || inSelectionMode || searchExpanded) 0f
+                    else chromeState?.collapseFraction ?: 0f
+                    translationY = -collapse * topBarTotalPx
+                    alpha = (1f - collapse * 0.80f).coerceIn(0f, 1f)
+                }
                 .background(topFeather)
-                .onSizeChanged { topOverlayHeightPx = it.height }
-                .padding(bottom = 14.dp),
+                .padding(top = statusBarInset, bottom = topFeatherTail, start = 12.dp, end = 6.dp),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(54.dp)
-                    .padding(horizontal = 12.dp),
+                    .height(topBarContentHeight),
                 contentAlignment = Alignment.Center,
             ) {
-                if (inSelectionMode) {
-                    val allVisibleSelected = filteredFavItems.isNotEmpty() && filteredFavItems.all { it.gid in selectedFavGids }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            IconButton(
-                                onClick = { selectedFavGids = emptySet() },
-                                modifier = Modifier.size(36.dp),
-                            ) {
-                                Icon(Icons.Rounded.Close, contentDescription = "退出多选", tint = OledColors.TextPrimary)
-                            }
-                            Text(
-                                text = "已选 ${selectedFavGids.size} 本",
-                                color = OledColors.TextPrimary,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        TextButton(
-                            onClick = {
-                                selectedFavGids = if (allVisibleSelected) {
-                                    emptySet()
-                                } else {
-                                    filteredFavItems.mapTo(HashSet()) { it.gid }
-                                }
-                            },
-                        ) {
-                            Icon(Icons.Rounded.SelectAll, contentDescription = null, modifier = Modifier.size(17.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (allVisibleSelected) "全不选" else "全选", fontSize = 13.sp)
-                        }
-                    }
-                } else AnimatedContent(
-                    targetState = searchExpanded && pageMode == FavoritesPageMode.FAVORITES && labState.authCookie.isLoggedIn,
-                    transitionSpec = { fadeIn() togetherWith fadeOut() },
-                    label = "fav-toolbar-morph",
-                ) { isSearching ->
-                    if (isSearching) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
+                val barMode = when {
+                    inSelectionMode -> 2
+                    searchExpanded && labState.authCookie.isLoggedIn -> 1
+                    else -> 0
+                }
+                AnimatedContent(
+                    targetState = barMode,
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(130)) },
+                    label = "fav-frameless-toolbar-mode",
+                ) { mode ->
+                    when (mode) {
+                        // 2 = Hitonsee Frameless Selection Bar (frees 100% of bottom viewport!)
+                        2 -> {
+                            val allVisibleSelected = filteredFavItems.isNotEmpty() && filteredFavItems.all { it.gid in selectedFavGids }
                             Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(38.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                                    .padding(horizontal = 10.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Icon(Icons.Rounded.Search, contentDescription = null, tint = OledColors.TextSecondary, modifier = Modifier.size(18.dp))
-                                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                                    if (favSearchText.isEmpty()) {
-                                        Text("在当前收藏夹搜索...", color = OledColors.TextSecondary.copy(alpha = 0.65f), fontSize = 13.sp)
-                                    }
-                                    BasicTextField(
-                                        value = favSearchText,
-                                        onValueChange = { favSearchText = it },
-                                        singleLine = true,
-                                        textStyle = TextStyle(color = OledColors.TextPrimary, fontSize = 13.5.sp),
-                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                        keyboardActions = KeyboardActions(onSearch = {
-                                            keyboard?.hide()
-                                            resetLocalFavFilters()
-                                            controller.refreshFavorites(favState.selectedSlot, favSearchText)
-                                        }),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
+                                IconButton(
+                                    onClick = { selectedFavGids = emptySet() },
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "退出多选", tint = Color(0xFFE6E6EC), modifier = Modifier.size(21.dp))
                                 }
-                                if (favSearchText.isNotEmpty()) {
+                                Text(
+                                    text = "已选 ${selectedFavGids.size}",
+                                    color = Color(0xFFF5F5F7),
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(horizontal = 4.dp),
+                                )
+                                IconButton(
+                                    onClick = {
+                                        selectedFavGids = if (allVisibleSelected) {
+                                            emptySet()
+                                        } else {
+                                            filteredFavItems.mapTo(HashSet()) { it.gid }
+                                        }
+                                    },
+                                    modifier = Modifier.size(42.dp),
+                                ) {
                                     Icon(
-                                        Icons.Rounded.Close,
-                                        contentDescription = "清空",
-                                        tint = OledColors.TextSecondary,
-                                        modifier = Modifier
-                                            .size(17.dp)
-                                            .clickable {
-                                                favSearchText = ""
-                                                resetLocalFavFilters()
-                                                controller.refreshFavorites(favState.selectedSlot, "")
-                                            },
+                                        Icons.Rounded.SelectAll,
+                                        contentDescription = if (allVisibleSelected) "全不选" else "全选",
+                                        tint = if (allVisibleSelected) SilkFeatheredGradients.OpticalPureWhite else Color(0xFFE6E6EC),
+                                        modifier = Modifier.size(22.dp),
                                     )
                                 }
-                            }
-                            TextButton(
-                                onClick = {
-                                    keyboard?.hide()
-                                    searchExpanded = false
-                                    if (favSearchText.isNotEmpty()) {
-                                        favSearchText = ""
-                                        controller.refreshFavorites(favState.selectedSlot, "")
-                                    }
-                                },
-                            ) {
-                                Text("取消", color = OledColors.TextSecondary, fontSize = 13.sp)
+                                IconButton(
+                                    onClick = {
+                                        val chosen = filteredFavItems.filter { it.gid in selectedFavGids }
+                                        selectedFavGids = emptySet()
+                                        requestNotifPermission()
+                                        Toast.makeText(context, "正在将 ${chosen.size} 本加入离线队列...", Toast.LENGTH_SHORT).show()
+                                        controller.batchEnqueueDownloads(chosen) { _, msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    modifier = Modifier.size(42.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = "批量下载", tint = Color(0xFFE6E6EC), modifier = Modifier.size(22.dp))
+                                }
+                                IconButton(
+                                    onClick = { showBatchMoveSheet = true },
+                                    modifier = Modifier.size(42.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "移至分组", tint = Color(0xFFE6E6EC), modifier = Modifier.size(22.dp))
+                                }
+                                IconButton(
+                                    onClick = { showBatchDeleteConfirm = true },
+                                    modifier = Modifier.size(42.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "取消收藏", tint = Color(0xFFE56B6F), modifier = Modifier.size(22.dp))
+                                }
                             }
                         }
-                    } else {
-                        val isFavActive = pageMode == FavoritesPageMode.FAVORITES
-                        val favTextColor by animateColorAsState(
-                            targetValue = if (isFavActive) OledColors.TextPrimary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
-                            animationSpec = tween(180),
-                            label = "fav-tab-color",
-                        )
-                        val watchedTextColor by animateColorAsState(
-                            targetValue = if (!isFavActive) OledColors.TextPrimary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
-                            animationSpec = tween(180),
-                            label = "watched-tab-color",
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+
+                        // 1 = Hitonsee Frameless Pure-Black Search Bar (0.75dp white hairline, zero gray box!)
+                        1 -> {
                             Row(
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Box {
+                                IconButton(
+                                    onClick = {
+                                        keyboard?.hide()
+                                        searchExpanded = false
+                                        if (favSearchText.isNotEmpty()) {
+                                            favSearchText = ""
+                                            controller.refreshFavorites(favState.selectedSlot, "")
+                                        }
+                                    },
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "退出搜索",
+                                        tint = Color(0xFFE6E6EC),
+                                        modifier = Modifier.size(21.dp),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(40.dp),
+                                ) {
                                     Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable {
-                                                if (!isFavActive) {
-                                                    pageMode = FavoritesPageMode.FAVORITES
-                                                } else if (labState.authCookie.isLoggedIn) {
-                                                    folderMenuExpanded = true
-                                                }
-                                            }
-                                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                                        modifier = Modifier.fillMaxSize(),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
-                                        selectedFolder?.let { f ->
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Color(f.colorHex).copy(alpha = if (isFavActive) 1f else 0.45f)),
+                                        Box(
+                                            modifier = Modifier.weight(1f),
+                                            contentAlignment = Alignment.CenterStart,
+                                        ) {
+                                            if (favSearchText.isEmpty()) {
+                                                Text(
+                                                    text = "搜索收藏夹标题 / 标签...",
+                                                    color = Color(0xFF72727A),
+                                                    fontSize = 15.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            BasicTextField(
+                                                value = favSearchText,
+                                                onValueChange = { favSearchText = it },
+                                                singleLine = true,
+                                                textStyle = TextStyle(color = Color(0xFFF2F0EB), fontSize = 15.sp),
+                                                cursorBrush = SolidColor(SilkFeatheredGradients.OpticalPureWhite),
+                                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                                keyboardActions = KeyboardActions(onSearch = {
+                                                    keyboard?.hide()
+                                                    resetLocalFavFilters()
+                                                    controller.refreshFavorites(favState.selectedSlot, favSearchText)
+                                                }),
+                                                modifier = Modifier.fillMaxWidth(),
                                             )
                                         }
+                                        if (favSearchText.isNotEmpty()) {
+                                            IconButton(
+                                                onClick = {
+                                                    favSearchText = ""
+                                                    resetLocalFavFilters()
+                                                    controller.refreshFavorites(favState.selectedSlot, "")
+                                                },
+                                                modifier = Modifier.size(38.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.Close, contentDescription = "清除", tint = Color(0xFFB4B4BC), modifier = Modifier.size(19.dp))
+                                            }
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .fillMaxWidth()
+                                            .height(0.75.dp)
+                                            .background(Color.White.copy(alpha = 0.22f)),
+                                    )
+                                }
+                            }
+                        }
+
+                        // 0 = Hitonsee Frameless Normal Bar (Left Folder Deck Trigger + Middle Blank Search + Right Search/Filter)
+                        else -> {
+                            val chevronRotation by animateFloatAsState(
+                                targetValue = if (folderMenuExpanded) 180f else 0f,
+                                animationSpec = tween(200),
+                                label = "fav-deck-chevron",
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                        ) {
+                                            if (labState.authCookie.isLoggedIn) {
+                                                folderMenuExpanded = !folderMenuExpanded
+                                            }
+                                        }
+                                        .padding(end = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    selectedFolder?.let { f ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(f.colorHex)),
+                                        )
+                                    }
+                                    Text(
+                                        text = if (labState.authCookie.isLoggedIn) folderTitle else "我的收藏",
+                                        color = Color(0xFFF5F5F7),
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = (-0.2).sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (labState.authCookie.isLoggedIn) {
+                                        if (folderCountText.isNotEmpty()) {
+                                            Text(
+                                                text = folderCountText,
+                                                color = Color(0xFF8A8A94),
+                                                fontSize = 12.sp,
+                                                modifier = Modifier.padding(top = 1.dp),
+                                            )
+                                        }
+                                        Icon(
+                                            Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "切换收藏夹",
+                                            tint = Color(0xFFA4A4AC),
+                                            modifier = Modifier
+                                                .size(18.dp)
+                                                .graphicsLayer { rotationZ = chevronRotation },
+                                        )
+                                    }
+                                }
+
+                                // Middle transparent blank search area (also shows compact active local filter hint!)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                        ) {
+                                            if (labState.authCookie.isLoggedIn) {
+                                                folderMenuExpanded = false
+                                                searchExpanded = true
+                                            }
+                                        }
+                                        .padding(horizontal = 4.dp),
+                                    contentAlignment = Alignment.CenterStart,
+                                ) {
+                                    val favHint = when {
+                                        favSearchText.isNotBlank() -> favSearchText
+                                        activeFilterCount > 0 -> "筛选 ${filteredFavItems.size}/${favState.items.size}"
+                                        else -> ""
+                                    }
+                                    if (favHint.isNotBlank()) {
                                         Text(
-                                            text = if (labState.authCookie.isLoggedIn) folderTitle else "收藏",
-                                            color = favTextColor,
-                                            fontSize = if (isFavActive) 18.5.sp else 16.5.sp,
-                                            fontWeight = if (isFavActive) FontWeight.Bold else FontWeight.Medium,
-                                            letterSpacing = (-0.3).sp,
+                                            text = favHint,
+                                            color = Color(0xFF8A8A94),
+                                            fontSize = 12.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        if (labState.authCookie.isLoggedIn) {
-                                            Icon(
-                                                Icons.Rounded.KeyboardArrowDown,
-                                                contentDescription = "切换收藏夹",
-                                                tint = if (isFavActive) OledColors.TextSecondary else OledColors.TextMuted.copy(alpha = 0.55f),
-                                                modifier = Modifier.size(17.dp),
-                                            )
-                                            if (folderCountText.isNotEmpty()) {
-                                                Text(
-                                                    text = folderCountText,
-                                                    color = if (isFavActive) OledColors.TextMuted else OledColors.TextMuted.copy(alpha = 0.5f),
-                                                    fontSize = 12.5.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                )
-                                            }
-                                        }
                                     }
+                                }
 
-                                    DropdownMenu(
-                                        expanded = folderMenuExpanded,
-                                        onDismissRequest = { folderMenuExpanded = false },
-                                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                    ) {
-                                        // Native E-Hentai Cloud Favorites Sort Order Toggle (fs_f / fs_p)
-                                        FavoritesSortOrder.entries.forEach { order ->
-                                            val isCurOrder = favState.sortOrder == order
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = "排序 · ${order.label}",
-                                                            color = if (isCurOrder) MaterialTheme.colorScheme.primary else OledColors.TextSecondary,
-                                                            fontWeight = if (isCurOrder) FontWeight.SemiBold else FontWeight.Normal,
-                                                            fontSize = 12.5.sp,
-                                                            modifier = Modifier.weight(1f),
-                                                        )
-                                                        if (isCurOrder) {
-                                                            Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
-                                                        }
-                                                    }
-                                                },
-                                                onClick = {
-                                                    folderMenuExpanded = false
-                                                    controller.setFavoritesSortOrder(order)
-                                                },
-                                            )
-                                        }
-                                        HitonseeDivider()
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                ) {
-                                                    Text(
-                                                        "全部收藏",
-                                                        color = if (favState.selectedSlot == null) MaterialTheme.colorScheme.primary else OledColors.TextPrimary,
-                                                        fontWeight = if (favState.selectedSlot == null) FontWeight.SemiBold else FontWeight.Normal,
-                                                        fontSize = 13.5.sp,
-                                                        modifier = Modifier.weight(1f),
-                                                    )
-                                                    if (totalFolderCount > 0) {
-                                                        Text("$totalFolderCount", color = OledColors.TextMuted, fontSize = 12.sp)
-                                                    }
-                                                    if (favState.selectedSlot == null) {
-                                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                                                    }
-                                                }
-                                            },
-                                            onClick = {
+                                if (labState.authCookie.isLoggedIn) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                            ) {
                                                 folderMenuExpanded = false
-                                                resetLocalFavFilters()
-                                                controller.refreshFavorites(null, favSearchText)
+                                                searchExpanded = true
                                             },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Search,
+                                            contentDescription = "搜索收藏",
+                                            tint = Color(0xFFD6D6DC),
+                                            modifier = Modifier.size(23.dp),
                                         )
-                                        HitonseeDivider()
-                                        favState.folders.forEach { folder ->
-                                            val isCurrent = favState.selectedSlot == folder.slot
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(8.dp)
-                                                                .clip(CircleShape)
-                                                                .background(Color(folder.colorHex)),
-                                                        )
-                                                        Text(
-                                                            text = folder.name,
-                                                            color = if (isCurrent) MaterialTheme.colorScheme.primary else OledColors.TextPrimary,
-                                                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                                            fontSize = 13.5.sp,
-                                                            modifier = Modifier.weight(1f),
-                                                        )
-                                                        if (folder.count > 0) {
-                                                            Text("${folder.count}", color = OledColors.TextMuted, fontSize = 12.sp)
-                                                        }
-                                                        if (isCurrent) {
-                                                            Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                                                        }
-                                                    }
-                                                },
-                                                onClick = {
-                                                    folderMenuExpanded = false
-                                                    resetLocalFavFilters()
-                                                    controller.refreshFavorites(folder.slot, favSearchText)
-                                                },
-                                            )
-                                        }
                                     }
-                                }
-
-                                // 「关注」placed cleanly right next to 「全部收藏 ▾ 数量」
-                                Text(
-                                    text = "关注",
-                                    color = watchedTextColor,
-                                    fontSize = if (!isFavActive) 18.5.sp else 16.5.sp,
-                                    fontWeight = if (!isFavActive) FontWeight.Bold else FontWeight.Medium,
-                                    letterSpacing = (-0.3).sp,
-                                    maxLines = 1,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            searchExpanded = false
-                                            selectedFavGids = emptySet()
-                                            pageMode = FavoritesPageMode.WATCHED
-                                        }
-                                        .padding(horizontal = 4.dp, vertical = 6.dp),
-                                )
-                            }
-
-                            if (labState.authCookie.isLoggedIn && !isFavActive) {
-                                IconButton(
-                                    onClick = {
-                                        showMyTagsSheet = true
-                                        controller.loadMyTags(forceRefresh = !myTagsState.hasLoadedOnce)
-                                    },
-                                    modifier = Modifier.size(38.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Style,
-                                        contentDescription = "管理云端关注标签",
-                                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
-                                        modifier = Modifier.size(21.dp),
-                                    )
-                                }
-                            } else if (labState.authCookie.isLoggedIn && isFavActive) {
-                                IconButton(
-                                    onClick = { searchExpanded = true },
-                                    modifier = Modifier.size(38.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Search,
-                                        contentDescription = "搜索收藏",
-                                        tint = if (favSearchText.isNotBlank()) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.80f)
-                                        },
-                                        modifier = Modifier.size(21.dp),
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { showFilterSheet = true },
-                                    modifier = Modifier.size(38.dp),
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                            ) {
+                                                folderMenuExpanded = false
+                                                showFilterSheet = true
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
                                         Icon(
                                             Icons.Rounded.FilterList,
-                                            contentDescription = "多标签筛选",
-                                            tint = if (activeFilterCount > 0) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.80f)
-                                            },
-                                            modifier = Modifier.size(21.dp),
+                                            contentDescription = "筛选",
+                                            tint = if (activeFilterCount > 0) SilkFeatheredGradients.OpticalPureWhite else Color(0xFFD6D6DC),
+                                            modifier = Modifier.size(23.dp),
                                         )
                                         if (activeFilterCount > 0) {
                                             Box(
                                                 modifier = Modifier
                                                     .align(Alignment.TopEnd)
-                                                    .size(6.dp)
+                                                    .padding(top = 8.dp, end = 8.dp)
+                                                    .size(5.dp)
                                                     .clip(CircleShape)
-                                                    .background(MaterialTheme.colorScheme.primary),
+                                                    .background(SilkFeatheredGradients.OpticalPureWhite),
                                             )
                                         }
                                     }
@@ -989,38 +827,11 @@ fun FavoritesScreen(
                 }
             }
 
-            if (pageMode == FavoritesPageMode.FAVORITES && activeFilterCount > 0 && labState.authCookie.isLoggedIn) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "本地筛选 (${filterMode.label}) · 匹配 ${filteredFavItems.size} / ${favState.items.size}",
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = "清除",
-                        color = OledColors.Danger,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable { resetLocalFavFilters() },
-                    )
-                }
-            }
-
-            if (pageMode == FavoritesPageMode.FAVORITES && labState.authCookie.isLoggedIn && favState.error.isNotBlank() && favState.items.isNotEmpty()) {
+            if (labState.authCookie.isLoggedIn && favState.error.isNotBlank() && favState.items.isNotEmpty()) {
                 Surface(
                     color = OledColors.Danger.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -1226,159 +1037,6 @@ fun FavoritesScreen(
             },
             dismissButton = { TextButton(onClick = { showBatchDeleteConfirm = false }) { Text("取消") } },
         )
-    }
-
-    // Official E-Hentai Cloud My Tags Management Sheet (opened from `关注` tab top-right!)
-    if (showMyTagsSheet) {
-        var newTagInput by remember { mutableStateOf("") }
-        val translator = controller.engine.tagTranslator
-        HitonseeBottomSheet(
-            onDismissRequest = { showMyTagsSheet = false },
-            scrollable = true,
-            maxHeightFraction = 0.85f,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("云端关注标签 (My Tags)", color = OledColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.5.sp)
-                        Text("同步至 E-Hentai 官网，控制「关注」动态流与云端隐藏", color = OledColors.TextSecondary, fontSize = 11.5.sp)
-                    }
-                    TextButton(onClick = { controller.loadMyTags(forceRefresh = true) }, enabled = !myTagsState.isLoading) {
-                        Text("刷新", fontSize = 12.5.sp)
-                    }
-                }
-
-                // Quick add new cloud tag
-                HitonseeSectionCard(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                    OutlinedTextField(
-                        value = newTagInput,
-                        onValueChange = { newTagInput = it },
-                        placeholder = { Text("例如 artist:xxx 或 parody:nikke", fontSize = 12.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = igonsoTextFieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        Button(
-                            onClick = {
-                                val t = newTagInput.trim()
-                                if (t.isNotEmpty()) {
-                                    controller.addCloudMyTag(t, watched = true, hidden = false) { ok, msg ->
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                        if (ok) newTagInput = ""
-                                    }
-                                }
-                            },
-                            enabled = !myTagsState.isSubmitting && newTagInput.isNotBlank(),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.weight(1f).height(40.dp),
-                        ) { Text("加入关注 (Watch)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold) }
-                        OutlinedButton(
-                            onClick = {
-                                val t = newTagInput.trim()
-                                if (t.isNotEmpty()) {
-                                    controller.addCloudMyTag(t, watched = false, hidden = true) { ok, msg ->
-                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                        if (ok) newTagInput = ""
-                                    }
-                                }
-                            },
-                            enabled = !myTagsState.isSubmitting && newTagInput.isNotBlank(),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.weight(1f).height(40.dp),
-                        ) { Text("云端隐藏 (Hide)", fontSize = 12.5.sp) }
-                    }
-                }
-
-                if (myTagsState.error.isNotBlank()) {
-                    Text(myTagsState.error, color = OledColors.Danger, fontSize = 12.sp)
-                }
-
-                when {
-                    myTagsState.isLoading && myTagsState.tags.isEmpty() -> {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 28.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                        }
-                    }
-                    myTagsState.tags.isEmpty() -> {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) {
-                            Text("云端暂无 My Tags 规则，可在上方添加或在画廊详情长按任意标签加入", color = OledColors.TextMuted, fontSize = 12.sp)
-                        }
-                    }
-                    else -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            myTagsState.tags.forEach { entry ->
-                                val colon = entry.tagName.indexOf(':')
-                                val zhLabel = if (colon > 0) {
-                                    translator.translateTag(entry.tagName.substring(0, colon), entry.tagName.substring(colon + 1))
-                                } else entry.tagName
-                                HitonseeSectionCard(contentPadding = 11.dp, containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Text(zhLabel, color = OledColors.TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text(entry.tagName, color = OledColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                        HitonseeTagChip(
-                                            label = "关注",
-                                            selected = entry.watched,
-                                            onClick = {
-                                                if (!myTagsState.isSubmitting) {
-                                                    controller.toggleCloudMyTag(entry, watched = !entry.watched, hidden = entry.hidden) { _, msg ->
-                                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                            },
-                                        )
-                                        HitonseeTagChip(
-                                            label = "隐藏",
-                                            selected = entry.hidden,
-                                            containerColor = if (entry.hidden) OledColors.Danger.copy(alpha = 0.18f) else null,
-                                            contentColor = if (entry.hidden) OledColors.Danger else null,
-                                            onClick = {
-                                                if (!myTagsState.isSubmitting) {
-                                                    controller.toggleCloudMyTag(entry, watched = entry.watched, hidden = !entry.hidden) { _, msg ->
-                                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                            },
-                                        )
-                                        IconButton(
-                                            onClick = {
-                                                if (!myTagsState.isSubmitting) {
-                                                    controller.deleteCloudMyTag(entry.tagId) { _, msg ->
-                                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                            },
-                                            modifier = Modifier.size(30.dp),
-                                        ) {
-                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = OledColors.TextSecondary, modifier = Modifier.size(16.dp))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-            }
-        }
     }
 }
 

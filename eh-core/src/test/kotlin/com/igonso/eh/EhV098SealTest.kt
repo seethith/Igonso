@@ -226,4 +226,19 @@ class EhV098SealTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun exStaticCoverPoolAndIpHealthRankerDemoteFailedIps() {
+        val ehgtIps = com.igonso.eh.network.EhBuiltinHosts.ipsFor("ehgt.org").orEmpty()
+        val exStaticIps = com.igonso.eh.network.EhBuiltinHosts.ipsFor("s.exhentai.org").orEmpty()
+        assertTrue(ehgtIps.size >= 2)
+        assertTrue(exStaticIps.size >= 2)
+
+        val ranker = com.igonso.eh.network.EhIpHealthRanker()
+        val addrs = ehgtIps.map { java.net.InetAddress.getByName(it) }
+        val failedIp = ehgtIps.first()
+        ranker.recordFailure(failedIp)
+        val sorted = ranker.sortAddresses(addrs).map { it.hostAddress }
+        assertEquals(failedIp, sorted.last())
+    }
 }

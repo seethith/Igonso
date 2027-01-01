@@ -226,6 +226,7 @@ data class GalleryListPage(
     val nextCursor: String? = null,
     val prevCursor: String? = null,
     val totalHint: String = "",
+    val resolvedLookupUrl: String? = null,
 )
 
 data class PageTokenEntry(

@@ -90,6 +90,7 @@ import androidx.compose.ui.unit.sp
 import com.igonso.app.BuildConfig
 import com.igonso.app.LocalCanUseDeviceAuth
 import com.igonso.app.LocalSuppressAutoLock
+import com.igonso.app.data.AppUpdateState
 import com.igonso.app.data.SafOfflineArchiveBridge
 import com.igonso.app.data.WebDavConfig
 import com.igonso.app.ui.components.HitonseeBottomSheet
@@ -125,15 +126,16 @@ import java.util.Locale
 fun SettingsScreen(
     controller: IgonsoController,
     devConsoleUnlocked: Boolean = BuildConfig.DEBUG,
-    onUnlockDevConsole: () -> Unit = {},
     onBack: () -> Unit,
     onOpenLab: () -> Unit,
     onOpenDevConsole: () -> Unit,
+    onOpenAbout: () -> Unit,
 ) {
     val lab by controller.lab.collectAsState()
     val uiPrefs by controller.uiPrefs.collectAsState()
     val webDavConfig by controller.webDavConfig.collectAsState()
     val webDavSyncing by controller.webDavSyncing.collectAsState()
+    val updateState by controller.updateState.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val suppressAutoLock = LocalSuppressAutoLock.current
@@ -150,7 +152,6 @@ fun SettingsScreen(
     var safBusy by remember { mutableStateOf(false) }
     var safProgressText by remember { mutableStateOf("") }
     var safProgressFrac by remember { mutableStateOf<Float?>(null) }
-    var versionTapCount by remember { mutableIntStateOf(0) }
 
     val safTreeLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -421,32 +422,16 @@ fun SettingsScreen(
                         )
                     }
                     HitonseeDivider(startIndent = 52.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .clickable {
-                                if (devConsoleUnlocked) {
-                                    Toast.makeText(context, "Igonso v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    versionTapCount++
-                                    val rem = 5 - versionTapCount
-                                    if (rem <= 0) {
-                                        onUnlockDevConsole()
-                                        Toast.makeText(context, "已解锁开发测试台", Toast.LENGTH_SHORT).show()
-                                    } else if (rem <= 2) {
-                                        Toast.makeText(context, "再点 $rem 次解锁开发测试台", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(Icons.Rounded.Info, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f), modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(16.dp))
-                        Text("关于 Igonso", color = OledColors.TextPrimary, fontSize = 14.5.sp, modifier = Modifier.weight(1f))
-                        Text("v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", color = OledColors.TextSecondary, fontSize = 12.5.sp)
+                    val aboutTrailing = when (val u = updateState) {
+                        is AppUpdateState.UpdateAvailable -> "发现新版本 ${u.release.tagName}"
+                        else -> "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
                     }
+                    UserMenuRow(
+                        icon = Icons.Rounded.Info,
+                        title = "关于与更新",
+                        trailingText = aboutTrailing,
+                        onClick = onOpenAbout,
+                    )
                 }
             }
             Spacer(Modifier.height(16.dp))

@@ -42,14 +42,17 @@ import kotlin.math.abs
  */
 class EhMultiIpRacer(
     private val transport: EhDualChannelTransport,
-    private val coverHedgeDelayMs: Long = 550L,
+    private val coverHedgeDelayMs: Long = 1_150L,
+    private val exCoverHedgeDelayMs: Long = 2_200L,
     private val controlHedgeDelayMs: Long = 2_800L,
 ) {
     private val pinnedClients = ConcurrentHashMap<String, OkHttpClient>()
-    // Shared OkHttp Dispatcher across ALL pinned IP & sprite clients (eliminates 8–10 duplicate thread pools!)
+    // Shared OkHttp Dispatcher across ALL pinned IP & sprite clients:
+    // 3+ pinned IPs share the same hostname (`ehgt.org` / `s.exhentai.org`), so `maxRequestsPerHost`
+    // must be generous enough that independent IPs never queue behind each other!
     private val sharedDispatcher = Dispatcher().apply {
-        maxRequests = 64
-        maxRequestsPerHost = 16
+        maxRequests = 96
+        maxRequestsPerHost = 36
     }
     private val trustManager = EhDirectSslSocketFactory.defaultTrustManagerAndFactory().second
     private val directSslFactory = EhDirectSslSocketFactory(
@@ -86,8 +89,12 @@ class EhMultiIpRacer(
     }
 
     /**
-     * Fetches an `ehgt.org` cover using 3-IP sharding + 800ms cross-IP hedged racing.
-     * Falls back to `transport.controlClient` when not in `DIRECT_DOH` mode or for non-ehgt hosts.
+     * Fetches an `ehgt.org` or `s.exhentai.org` cover using multi-IP sharding + hedged racing.
+     * - `ehgt.org` (3 LeaseWeb NL IPs): shards across proven-fast IPs with a 1.15s hedge delay
+     *   (avoids cold-handshake 2x request storms while recovering fast from stalled TCP streams).
+     * - `s.exhentai.org` (ExHentai origin IPs): attaches auth cookies + uses a gentler 2.2s hedge
+     *   delay across top healthy IPs so ExHentai covers never serialize behind control HTML.
+     * Falls back to `transport.controlClient` when not in `DIRECT_DOH` mode or for other hosts.
      */
     suspend fun fetchEhgtCoverRaced(
         url: String,
@@ -95,10 +102,10 @@ class EhMultiIpRacer(
     ): ByteArray = withContext(Dispatchers.IO) {
         val cfg = transport.config
         val host = url.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
-        val ips = if (cfg.routingMode == EhRoutingMode.DIRECT_DOH && cfg.useBuiltinHosts) {
-            EhBuiltinHosts.ipsFor(host)?.takeIf {
-                it.size >= 2 && (host == "ehgt.org" || host.endsWith(".ehgt.org"))
-            }
+        val isEhgt = host == "ehgt.org" || host.endsWith(".ehgt.org")
+        val isExStatic = host == "s.exhentai.org"
+        val ips = if (cfg.routingMode == EhRoutingMode.DIRECT_DOH && cfg.useBuiltinHosts && (isEhgt || isExStatic)) {
+            EhBuiltinHosts.ipsFor(host)?.takeIf { it.size >= 2 }
         } else null
 
         if (ips == null) {
@@ -106,14 +113,14 @@ class EhMultiIpRacer(
         }
 
         // Order IPs by live health ranker. Prefer sharding primary across proven-fast IPs (<900ms)
-        // so slow European IPs experiencing 1.2s TCP retransmissions are reserved as tertiary fallback!
+        // so slow European IPs experiencing TCP retransmissions are reserved as fallback!
         val ordered = transport.ipRanker
             .sortAddresses(ips.map { InetAddress.getByName(it) })
             .mapNotNull { it.hostAddress }
         val fastPool = ordered.filter { ip ->
             val ewma = transport.ipRanker.ewmaMsFor(ip)
             ewma == null || ewma < 900.0
-        }.ifEmpty { ordered }
+        }.ifEmpty { ordered }.take(4)
         val primaryIp = fastPool[(url.hashCode() and 0x7fffffff) % fastPool.size]
         val remaining = ordered.filter { it != primaryIp }
         val secondaryIp = remaining.firstOrNull() ?: ordered.first()
@@ -125,7 +132,8 @@ class EhMultiIpRacer(
             primaryIp = primaryIp,
             secondaryIp = secondaryIp,
             tertiaryIp = tertiaryIp,
-            hedgeDelayMs = coverHedgeDelayMs,
+            hedgeDelayMs = if (isExStatic) exCoverHedgeDelayMs else coverHedgeDelayMs,
+            includeCookies = isExStatic,
         )
     }
 
@@ -289,8 +297,9 @@ class EhMultiIpRacer(
         secondaryIp: String,
         tertiaryIp: String?,
         hedgeDelayMs: Long,
+        includeCookies: Boolean = false,
     ): ByteArray = supervisorScope {
-        val primaryCall = newCoverCall(clientForPinnedIp(primaryIp, isCover = true), url, referer)
+        val primaryCall = newCoverCall(clientForPinnedIp(primaryIp, isCover = true, includeCookies = includeCookies), url, referer)
         val primaryTask = async { executeCallBytes(primaryCall) }
         var secondaryCall: Call? = null
         var secondaryTask: Deferred<Result<ByteArray>>? = null
@@ -300,35 +309,48 @@ class EhMultiIpRacer(
             if (early != null && early.isSuccess) {
                 return@supervisorScope early.getOrThrow()
             }
+            if (early != null && early.isFailure) {
+                transport.ipRanker.recordFailure(primaryIp)
+            }
 
-            secondaryCall = newCoverCall(clientForPinnedIp(secondaryIp, isCover = true), url, referer)
+            secondaryCall = newCoverCall(clientForPinnedIp(secondaryIp, isCover = true, includeCookies = includeCookies), url, referer)
             secondaryTask = async { executeCallBytes(secondaryCall) }
 
             if (early != null && early.isFailure) {
                 val secRes = secondaryTask.await()
                 if (secRes.isSuccess) return@supervisorScope secRes.getOrThrow()
+                transport.ipRanker.recordFailure(secondaryIp)
                 if (tertiaryIp != null) {
-                    val tertCall = newCoverCall(clientForPinnedIp(tertiaryIp, isCover = true), url, referer)
-                    return@supervisorScope executeCallBytes(tertCall).getOrThrow()
+                    val tertCall = newCoverCall(clientForPinnedIp(tertiaryIp, isCover = true, includeCookies = includeCookies), url, referer)
+                    val tertRes = executeCallBytes(tertCall)
+                    if (tertRes.isSuccess) return@supervisorScope tertRes.getOrThrow()
+                    transport.ipRanker.recordFailure(tertiaryIp)
+                    throw checkNotNull(tertRes.exceptionOrNull())
                 }
                 throw checkNotNull(secRes.exceptionOrNull())
             }
 
             // Both primary and secondary are live — first success wins, cancel loser immediately!
-            val (firstRes, loserTask, loserCall) = select<Triple<Result<ByteArray>, Deferred<Result<ByteArray>>, Call>> {
-                primaryTask.onAwait { Triple(it, secondaryTask, secondaryCall) }
-                secondaryTask.onAwait { Triple(it, primaryTask, primaryCall) }
-            }
+            val (firstIp, firstRes, loserIp, loserTask, loserCall) =
+                select<RacedBytesResult> {
+                    primaryTask.onAwait { RacedBytesResult(primaryIp, it, secondaryIp, secondaryTask, secondaryCall) }
+                    secondaryTask.onAwait { RacedBytesResult(secondaryIp, it, primaryIp, primaryTask, primaryCall) }
+                }
             if (firstRes.isSuccess) {
                 loserCall.cancel()
                 loserTask.cancel()
                 return@supervisorScope firstRes.getOrThrow()
             }
+            transport.ipRanker.recordFailure(firstIp)
             val secondRes = loserTask.await()
             if (secondRes.isSuccess) return@supervisorScope secondRes.getOrThrow()
+            transport.ipRanker.recordFailure(loserIp)
             if (tertiaryIp != null) {
-                val tertCall = newCoverCall(clientForPinnedIp(tertiaryIp, isCover = true), url, referer)
-                return@supervisorScope executeCallBytes(tertCall).getOrThrow()
+                val tertCall = newCoverCall(clientForPinnedIp(tertiaryIp, isCover = true, includeCookies = includeCookies), url, referer)
+                val tertRes = executeCallBytes(tertCall)
+                if (tertRes.isSuccess) return@supervisorScope tertRes.getOrThrow()
+                transport.ipRanker.recordFailure(tertiaryIp)
+                throw checkNotNull(tertRes.exceptionOrNull())
             }
             throw checkNotNull(secondRes.exceptionOrNull() ?: firstRes.exceptionOrNull())
         } finally {
@@ -344,6 +366,14 @@ class EhMultiIpRacer(
             }
         }
     }
+
+    private data class RacedBytesResult(
+        val winnerIp: String,
+        val result: Result<ByteArray>,
+        val loserIp: String,
+        val loserTask: Deferred<Result<ByteArray>>,
+        val loserCall: Call,
+    )
 
     private suspend fun raceTextAcrossIps(
         url: String,
@@ -393,9 +423,9 @@ class EhMultiIpRacer(
         }
     }
 
-    private fun clientForPinnedIp(ip: String, isCover: Boolean): OkHttpClient {
+    private fun clientForPinnedIp(ip: String, isCover: Boolean, includeCookies: Boolean = !isCover): OkHttpClient {
         pruneStaleGenerationClients()
-        val key = "${transport.networkGeneration}|$ip|$isCover"
+        val key = "${transport.networkGeneration}|$ip|$isCover|$includeCookies"
         return pinnedClients.computeIfAbsent(key) {
             val cfg = transport.config
             val pinnedAddr = listOf(InetAddress.getByName(ip))
@@ -403,7 +433,7 @@ class EhMultiIpRacer(
                 .dispatcher(sharedDispatcher)
                 .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
                 .apply {
-                    if (!isCover) cookieJar(transport.cookieJar)
+                    if (includeCookies) cookieJar(transport.cookieJar)
                 }
                 .addNetworkInterceptor(EhDualChannelTransport.cleartextGuardInterceptor)
                 // Only pin IP for hosts that own this IP; delegate cross-host 301/302 redirects to normal DoH DNS!

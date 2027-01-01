@@ -153,6 +153,7 @@ data class IgonsoUiPrefs(
     val tabletSplitLayout: Boolean = true, // 2-pane adaptive Detail layout on wide/tablet screens (>=600dp)
     val customDownloadTreeUri: String = "", // Persisted SAF tree URI for offline archive sync/restore
     val webDavAutoSyncOnStart: Boolean = false,
+    val autoCheckUpdateEnabled: Boolean = true,
 )
 
 object CustomHostsParser {
@@ -488,6 +489,7 @@ class IgonsoSettingsStore(context: Context) {
             tabletSplitLayout = prefs.getBoolean(KEY_TABLET_SPLIT_LAYOUT, true),
             customDownloadTreeUri = prefs.getString(KEY_CUSTOM_DOWNLOAD_TREE_URI, "").orEmpty(),
             webDavAutoSyncOnStart = prefs.getBoolean(KEY_WEBDAV_AUTO_SYNC, false),
+            autoCheckUpdateEnabled = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true),
         )
     }
 
@@ -559,6 +561,7 @@ class IgonsoSettingsStore(context: Context) {
             .putBoolean(KEY_TABLET_SPLIT_LAYOUT, ui.tabletSplitLayout)
             .putString(KEY_CUSTOM_DOWNLOAD_TREE_URI, ui.customDownloadTreeUri)
             .putBoolean(KEY_WEBDAV_AUTO_SYNC, ui.webDavAutoSyncOnStart)
+            .putBoolean(KEY_AUTO_CHECK_UPDATE, ui.autoCheckUpdateEnabled)
 
     fun loadTagDbUpdatedAtMs(): Long = prefs.getLong(KEY_TAG_DB_UPDATED_AT, 0L)
 
@@ -1456,6 +1459,7 @@ class IgonsoSettingsStore(context: Context) {
             tabletSplitLayout = obj.optBoolean("tabletSplitLayout", fallback.tabletSplitLayout),
             customDownloadTreeUri = fallback.customDownloadTreeUri, // Device-scoped SAF URI never blindly overwritten
             webDavAutoSyncOnStart = obj.optBoolean("webDavAutoSyncOnStart", fallback.webDavAutoSyncOnStart),
+            autoCheckUpdateEnabled = obj.optBoolean("autoCheckUpdateEnabled", fallback.autoCheckUpdateEnabled),
         )
     }
 
@@ -1634,6 +1638,7 @@ class IgonsoSettingsStore(context: Context) {
         const val KEY_TABLET_SPLIT_LAYOUT = "tablet_split_layout"
         const val KEY_CUSTOM_DOWNLOAD_TREE_URI = "custom_download_tree_uri"
         const val KEY_WEBDAV_AUTO_SYNC = "webdav_auto_sync"
+        const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
         const val KEY_TAG_DB_UPDATED_AT = "tag_db_updated_at"
         const val KEY_SEARCH_HISTORY = "search_history"
         const val KEY_READ_HISTORY = "read_history_json"

@@ -16,6 +16,12 @@ object EhBuiltinHosts {
         "172.66.132.196",
     )
 
+    // Verified live LeaseWeb NL direct IPs for upld.e-hentai.org (serve valid *.e-hentai.org wildcard cert with NO SNI)
+    private val ehUpldIps = listOf(
+        "85.17.247.144",
+        "95.211.142.153",
+    )
+
     private val ehApiIps = listOf(
         "37.48.92.161",
         "95.211.79.44",
@@ -52,9 +58,11 @@ object EhBuiltinHosts {
         "e-hentai.org" to ehFrontendIps,
         "www.e-hentai.org" to ehFrontendIps,
         "forums.e-hentai.org" to ehFrontendIps,
+        "upld.e-hentai.org" to ehUpldIps,
         "api.e-hentai.org" to ehApiIps,
         "exhentai.org" to exOriginIps,
         "s.exhentai.org" to exOriginIps,
+        "upld.exhentai.org" to exOriginIps,
         "ehgt.org" to ehgtLiveIps,
         "ul.ehgt.org" to ehgtLiveIps,
         "s.ehgt.org" to ehgtLiveIps,
@@ -148,7 +156,6 @@ object EhBuiltinHosts {
     /** Domains eligible for SNI-less direct TLS handshakes when connecting directly without proxy. */
     fun supportsSniLessDirect(hostname: String): Boolean {
         val h = hostname.trim().lowercase()
-        if (h == "upld.e-hentai.org" || h == "upld.exhentai.org") return false
         return h in defaultHostIps ||
             h.endsWith(".e-hentai.org") ||
             h.endsWith(".exhentai.org") ||
@@ -159,8 +166,10 @@ object EhBuiltinHosts {
     /** Exact or suffix match so any `*.ehgt.org` / `*.exhentai.org` subdomain hits the verified pool in 0ms. */
     fun ipsFor(hostname: String): List<String>? {
         val h = hostname.trim().lowercase()
-        if (h == "upld.e-hentai.org" || h == "upld.exhentai.org") return null
+        // upld.e-hentai.org uses dedicated LeaseWeb NL upload servers, NEVER Cloudflare frontend dynamic IPs!
         val canonicalKey = when {
+            h == "upld.e-hentai.org" -> "upld.e-hentai.org"
+            h == "upld.exhentai.org" -> "exhentai.org"
             h == "api.e-hentai.org" -> "api.e-hentai.org"
             h == "ehgt.org" || h.endsWith(".ehgt.org") -> "ehgt.org"
             h == "exhentai.org" || h.endsWith(".exhentai.org") -> "exhentai.org"
@@ -168,6 +177,7 @@ object EhBuiltinHosts {
             else -> null
         }
         val staticPool = defaultHostIps[h] ?: when (canonicalKey) {
+            "upld.e-hentai.org" -> ehUpldIps
             "ehgt.org" -> ehgtLiveIps
             "exhentai.org" -> exOriginIps
             "e-hentai.org" -> ehFrontendIps

@@ -35,6 +35,7 @@ internal class BrowseSearchDelegate(
     private var tagSuggestJob: Job? = null
     private var browseJob: Job? = null
     private var browseLoadMoreJob: Job? = null
+    private var browseTailEnrichJob: Job? = null
     private val browseGeneration = AtomicLong(0L)
 
     private val _searchHistory = MutableStateFlow(engine.settings.loadSearchHistory())
@@ -160,6 +161,7 @@ internal class BrowseSearchDelegate(
         val state = _browse.value
         browseJob?.cancel()
         browseLoadMoreJob?.cancel()
+        browseTailEnrichJob?.cancel()
         val gen = browseGeneration.incrementAndGet()
 
         if (state.tab == SearchTab.WATCHED && !isLoggedIn()) {
@@ -200,10 +202,20 @@ internal class BrowseSearchDelegate(
                 .onSuccess { firstPage ->
                     if (browseGeneration.get() != gen) return@onSuccess
                     val prefs = uiPrefsProvider()
-                    var displayItems = enrichAndFilter(firstPage.items, state, prefs)
+                    val splitTail = needsCompleteTagEnrichment(state, prefs) && firstPage.items.size > 25
+                    val headRaw = if (splitTail) firstPage.items.take(25) else firstPage.items
+                    val tailRaw = if (splitTail) firstPage.items.drop(25) else emptyList()
+                    var displayItems = enrichAndFilter(headRaw, state, prefs)
                     var nextCursor = firstPage.nextCursor
                     var currentToplistPage = 0
                     var lastRawCount = firstPage.items.size
+
+                    // If head 25 were all filtered out while tail exists, try tail immediately before advancing pages
+                    var pendingTail = tailRaw
+                    if (displayItems.isEmpty() && pendingTail.isNotEmpty()) {
+                        displayItems = enrichAndFilter(pendingTail, state, prefs)
+                        pendingTail = emptyList()
+                    }
 
                     // If local filtering wiped out page 1 completely, auto-advance up to 2 pages so users don't hit a false empty screen.
                     var extraHops = 0
@@ -235,6 +247,9 @@ internal class BrowseSearchDelegate(
                             error = "",
                         )
                     }
+                    if (displayItems.isNotEmpty()) {
+                        engine.prewarmCoverUrls(displayItems.map { it.coverUrl })
+                    }
                     if (displayItems.isNotEmpty() &&
                         state.keyword.isBlank() &&
                         state.selectedCategories.isEmpty() &&
@@ -248,6 +263,19 @@ internal class BrowseSearchDelegate(
                         (state.tab == SearchTab.POPULAR || state.tab == SearchTab.FRONT)
                     ) {
                         engine.settings.saveBrowseSnapshotAsync(engine.transport.config.site, state.tab, displayItems)
+                    }
+                    // Enrich remaining >25 rows asynchronously so first screen never waits 4.5s for chunk #2!
+                    if (pendingTail.isNotEmpty()) {
+                        browseTailEnrichJob = scope.launch {
+                            val tailFiltered = enrichAndFilter(pendingTail, state, uiPrefsProvider())
+                            if (browseGeneration.get() != gen || tailFiltered.isEmpty()) return@launch
+                            _browse.update { cur ->
+                                val seen = cur.items.mapTo(HashSet()) { it.gid }
+                                val appended = tailFiltered.filter { it.gid !in seen }
+                                if (appended.isEmpty()) cur else cur.copy(items = cur.items + appended, isEmptyResult = false)
+                            }
+                            engine.prewarmCoverUrls(tailFiltered.map { it.coverUrl })
+                        }
                     }
                 }
                 .onFailure { err ->
@@ -613,6 +641,23 @@ internal class BrowseSearchDelegate(
         refreshBrowse(clearExisting = true)
     }
 
+    private fun needsCompleteTagEnrichment(
+        state: BrowseUiState,
+        prefs: IgonsoUiPrefs,
+    ): Boolean {
+        val effectiveHideAi = state.hideAiOverride ?: prefs.hideAi
+        val hasTagBlockRules = effectiveHideAi || prefs.blockedTags.any { it.isNotBlank() }
+        if (!hasTagBlockRules) return false
+        if (state.tab == SearchTab.POPULAR || state.tab == SearchTab.TOPLIST) return true
+        val serverTokens = EhGalleryFilter.toServerExclusionTokens(
+            blockedTags = prefs.blockedTags,
+            hideAi = effectiveHideAi,
+            translator = engine.tagTranslator,
+        )
+        val expectedCount = prefs.blockedTags.count { it.isNotBlank() } + (if (effectiveHideAi) 1 else 0)
+        return serverTokens.size < expectedCount
+    }
+
     private suspend fun enrichAndFilter(
         items: List<GallerySummary>,
         state: BrowseUiState,
@@ -626,7 +671,12 @@ internal class BrowseSearchDelegate(
             blockedTags = prefs.blockedTags,
         )
         if (!hasFilters || items.isEmpty()) return items
-        val enriched = engine.enrichGalleryTagsIfNeeded(items, forceEnrichTagless = true)
+        val requireCompleteTags = needsCompleteTagEnrichment(state, prefs)
+        val enriched = engine.enrichGalleryTagsIfNeeded(
+            items = items,
+            forceEnrichTagless = true,
+            requireCompleteTags = requireCompleteTags,
+        )
         return EhGalleryFilter.filterGalleries(
             items = enriched,
             onlyChinese = effectiveOnlyChinese,

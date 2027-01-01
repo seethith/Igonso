@@ -24,6 +24,7 @@ import com.igonso.app.service.IgonsoDownloadService
 import com.igonso.eh.model.EhAuthCookie
 import com.igonso.eh.model.EhNetworkConfig
 import com.igonso.eh.model.EhRoutingMode
+import com.igonso.eh.model.GalleryDetail
 import com.igonso.eh.model.GallerySummary
 import com.igonso.eh.model.GalleryTag
 import com.igonso.eh.model.PageTokenEntry
@@ -40,8 +41,11 @@ import com.igonso.eh.protocol.EhQuotaExceededException
 import com.igonso.eh.tags.EhTagTranslator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -52,6 +56,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -151,17 +156,47 @@ class IgonsoEngine(context: Context) {
     private val gdataTagCache = LruCache<Long, GDataTagSnapshot>(500)
 
     /**
-     * Enriches tagless list rows (such as E-Hentai `toplist.php` compact rows) via free official
-     * `api.php` `gdata` batch queries (0 Image Limits consumed) when local tag filtering is active.
+     * Caches full gallery tags resolved from a detail page so subsequent list passes can filter
+     * accurately without issuing an extra `gdata` batch request.
+     */
+    fun cacheCompleteGalleryTags(detail: GalleryDetail) {
+        val fullTags = detail.tagsByNamespace.flatMap { (ns, names) ->
+            names.map { name -> GalleryTag(ns, name) }
+        }
+        if (fullTags.isEmpty() && detail.language.isBlank() && detail.titleJpn.isBlank()) return
+        gdataTagCache.put(
+            detail.gid,
+            GDataTagSnapshot(
+                tags = fullTags,
+                language = detail.language,
+                titleJpn = detail.titleJpn,
+            ),
+        )
+    }
+
+    /**
+     * Enriches list rows via free official `api.php` `gdata` batch queries (0 Image Limits consumed)
+     * when local tag filtering is active:
+     * - When [requireCompleteTags] is true (e.g. `POPULAR` / `TOPLIST` where E-Hentai ignores
+     *   server-side `f_search` exclusions, or when blocked tags exceed server query capacity),
+     *   enriches EVERY uncached row because E-Hentai `dm_e` HTML rows omit overflow/lower-weight
+     *   tags like `male:males only`.
+     * - Otherwise enriches only tagless rows (`item.tags.isEmpty()`).
      */
     suspend fun enrichGalleryTagsIfNeeded(
         items: List<GallerySummary>,
         forceEnrichTagless: Boolean,
+        requireCompleteTags: Boolean = false,
     ): List<GallerySummary> {
-        if (!forceEnrichTagless || items.isEmpty()) return items
+        if ((!forceEnrichTagless && !requireCompleteTags) || items.isEmpty()) return items
         val missingNetwork = ArrayList<Pair<Long, String>>()
         for (item in items) {
-            if (item.tags.isEmpty() && gdataTagCache.get(item.gid) == null && item.token.isNotBlank()) {
+            val needsFetch = if (requireCompleteTags) {
+                gdataTagCache.get(item.gid) == null
+            } else {
+                item.tags.isEmpty() && gdataTagCache.get(item.gid) == null
+            }
+            if (needsFetch && item.token.isNotBlank()) {
                 missingNetwork.add(item.gid to item.token)
             }
         }
@@ -175,20 +210,21 @@ class IgonsoEngine(context: Context) {
         }
         var changed = false
         val merged = items.map { item ->
-            if (item.tags.isNotEmpty()) {
-                item
-            } else {
-                val cached = gdataTagCache.get(item.gid)
-                if (cached != null) {
-                    changed = true
-                    item.copy(
-                        tags = cached.tags,
-                        language = item.language.ifBlank { cached.language },
-                        titleJpn = item.titleJpn.ifBlank { cached.titleJpn },
-                    )
+            val cached = gdataTagCache.get(item.gid)
+            if (cached != null && (requireCompleteTags || item.tags.isEmpty() || cached.tags.size > item.tags.size)) {
+                changed = true
+                val combinedTags = if (item.tags.isEmpty()) {
+                    cached.tags
                 } else {
-                    item
+                    (cached.tags + item.tags).distinctBy { "${it.namespace.lowercase()}:${it.name.lowercase()}" }
                 }
+                item.copy(
+                    tags = combinedTags,
+                    language = item.language.ifBlank { cached.language },
+                    titleJpn = item.titleJpn.ifBlank { cached.titleJpn },
+                )
+            } else {
+                item
             }
         }
         return if (changed) merged else items
@@ -278,6 +314,13 @@ class IgonsoEngine(context: Context) {
     private val pageDecodeLocks = Array(32) { Mutex() }
     private val tagSyncMutex = Mutex()
     private val coverDecodeSemaphore = Semaphore(6)
+    // Decoupled single-flight cover downloads: survive BrowseScreen unmount on Detail navigation so
+    // half-finished covers finish writing to disk and appear instantly when returning to Home!
+    private val inFlightCoverDownloads = ConcurrentHashMap<String, Deferred<File?>>()
+    private val coverNetworkSemaphore = Semaphore(12)
+    private val coverPrewarmSemaphore = Semaphore(4)
+    @Volatile
+    private var coverPrewarmJob: Job? = null
 
     init {
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -640,6 +683,7 @@ class IgonsoEngine(context: Context) {
         transport.updateConfig(config)
         apiClient.multiIpRacer.evictAll()
         apiClient.clearShowkeyCache()
+        cancelInFlightCoverDownloads()
         // Flush context-bound metadata & stale browse cache when site or routing mode changes
         readerPipeline.invalidateForContextChange()
         if (prev.site != config.site) {
@@ -661,6 +705,14 @@ class IgonsoEngine(context: Context) {
             "cv:$sheetUrl"
         }
         return coverBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }
+    }
+
+    /** Fast check for whether the cover or sprite sheet is already stored on local disk cache. */
+    fun hasDiskCachedCover(url: String, sprite: SpriteRegion? = null): Boolean {
+        val sheetUrl = sprite?.sheetUrl ?: url
+        if (sheetUrl.isBlank()) return false
+        val file = File(coverCacheDir, "${sha1(sheetUrl)}.img")
+        return file.exists() && file.length() > 64L
     }
 
     fun getCachedOfflineCoverBitmap(gid: Long): Bitmap? =
@@ -987,40 +1039,91 @@ class IgonsoEngine(context: Context) {
             }
             coverBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
 
+            // Perform decoupled single-flight download BEFORE acquiring striped decode lock so two
+            // unrelated covers that hash to the same decode stripe never serialize over the network!
+            val capMaxSide = sprite == null
+            val sheetFile = ensureCoverSheetFile(sheetUrl) ?: return@withContext null
+
+            val decoded = sheetDecodeLock(sheetUrl).withLock {
+                coverBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withLock it }
+                val firstTry = coverDecodeSemaphore.withPermit { decodeCoverFile(sheetFile, capMaxSide) }
+                if (firstTry != null) return@withLock sliceAndCacheCover(firstTry, sprite, cacheKey)
+                sheetFile.delete()
+                null
+            }
+            if (decoded != null) return@withContext decoded
+
+            // Corrupted cached file self-heal: re-fetch outside decode lock, then decode once more.
+            val retryFile = ensureCoverSheetFile(sheetUrl) ?: return@withContext null
             sheetDecodeLock(sheetUrl).withLock {
                 coverBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withLock it }
-                val capMaxSide = sprite == null
-                val sheetFile = ensureCoverSheetFile(sheetUrl) ?: return@withLock null
-                var full = coverDecodeSemaphore.withPermit { decodeCoverFile(sheetFile, capMaxSide) }
-                if (full == null) {
-                    // Release decode permit BEFORE network retry so other covers never starve!
-                    sheetFile.delete()
-                    val retryFile = ensureCoverSheetFile(sheetUrl) ?: return@withLock null
-                    full = coverDecodeSemaphore.withPermit { decodeCoverFile(retryFile, capMaxSide) }
-                }
-                val decodedSheet = full ?: return@withLock null
-
-                val result = if (sprite != null) {
-                    val safeX = sprite.x.coerceIn(0, (decodedSheet.width - 1).coerceAtLeast(0))
-                    val safeY = sprite.y.coerceIn(0, (decodedSheet.height - 1).coerceAtLeast(0))
-                    val safeW = sprite.width.coerceAtMost(decodedSheet.width - safeX).coerceAtLeast(1)
-                    val safeH = sprite.height.coerceAtMost(decodedSheet.height - safeY).coerceAtLeast(1)
-                    val tile = runCatching { Bitmap.createBitmap(decodedSheet, safeX, safeY, safeW, safeH) }.getOrNull()
-                    if (tile == null) {
-                        decodedSheet.recycle()
-                        return@withLock null
-                    }
-                    if (tile !== decodedSheet) {
-                        decodedSheet.recycle()
-                    }
-                    tile
-                } else {
-                    decodedSheet
-                }
-                coverBitmapCache.put(cacheKey, result)
-                result
+                val retryFull = coverDecodeSemaphore.withPermit { decodeCoverFile(retryFile, capMaxSide) }
+                    ?: return@withLock null
+                sliceAndCacheCover(retryFull, sprite, cacheKey)
             }
         }
+
+    private fun sliceAndCacheCover(
+        decodedSheet: Bitmap,
+        sprite: SpriteRegion?,
+        cacheKey: String,
+    ): Bitmap? {
+        val result = if (sprite != null) {
+            val safeX = sprite.x.coerceIn(0, (decodedSheet.width - 1).coerceAtLeast(0))
+            val safeY = sprite.y.coerceIn(0, (decodedSheet.height - 1).coerceAtLeast(0))
+            val safeW = sprite.width.coerceAtMost(decodedSheet.width - safeX).coerceAtLeast(1)
+            val safeH = sprite.height.coerceAtMost(decodedSheet.height - safeY).coerceAtLeast(1)
+            val tile = runCatching { Bitmap.createBitmap(decodedSheet, safeX, safeY, safeW, safeH) }.getOrNull()
+            if (tile == null) {
+                decodedSheet.recycle()
+                return null
+            }
+            if (tile !== decodedSheet) {
+                decodedSheet.recycle()
+            }
+            tile
+        } else {
+            decodedSheet
+        }
+        coverBitmapCache.put(cacheKey, result)
+        return result
+    }
+
+    /**
+     * Gently prewarms the first screen of gallery covers into disk cache in the background
+     * immediately after a list page arrives (0 Image Limits cost, single-flight deduplicated with UI).
+     */
+    fun prewarmCoverUrls(urls: List<String>, maxCount: Int = 10) {
+        val targets = urls.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(maxCount)
+            .toList()
+        if (targets.isEmpty()) return
+        coverPrewarmJob?.cancel()
+        coverPrewarmJob = engineScope.launch {
+            for (u in targets) {
+                if (coverBitmapCache.get("cv:$u")?.takeIf { !it.isRecycled } != null) continue
+                val hash = sha1(u)
+                val cachedFile = File(coverCacheDir, "$hash.img")
+                if (cachedFile.exists() && cachedFile.length() > 64L) continue
+                launch {
+                    coverPrewarmSemaphore.withPermit {
+                        runCatching { ensureCoverSheetFile(u) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cancelInFlightCoverDownloads() {
+        coverPrewarmJob?.cancel()
+        coverPrewarmJob = null
+        val snapshot = inFlightCoverDownloads.values.toList()
+        inFlightCoverDownloads.clear()
+        snapshot.forEach { it.cancel() }
+    }
 
     /** Saves already-downloaded cover/sprite bytes into disk cache with 150MB LRU cap. */
     suspend fun putCoverSheetBytes(url: String, bytes: ByteArray) = withContext(Dispatchers.IO) {
@@ -1135,6 +1238,7 @@ class IgonsoEngine(context: Context) {
     }
 
     fun clearCoverCacheOnly() {
+        cancelInFlightCoverDownloads()
         coverBitmapCache.evictAll()
         coverCacheDir.listFiles()?.forEach { it.delete() }
         settings.clearBrowseSnapshot()
@@ -1148,6 +1252,7 @@ class IgonsoEngine(context: Context) {
     }
 
     fun clearAllCaches() {
+        cancelInFlightCoverDownloads()
         coverBitmapCache.evictAll()
         pageMediaCache.evictAll()
         regionTileCache.evictAll()
@@ -1166,35 +1271,50 @@ class IgonsoEngine(context: Context) {
         val hash = sha1(url)
         val file = File(coverCacheDir, "$hash.img")
         if (file.exists() && file.length() > 64L) {
-            file.setLastModified(System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            if (now - file.lastModified() > 60_000L) {
+                file.setLastModified(now)
+            }
             return file
         }
-        return sheetDownloadLock(hash).withLock {
-            if (file.exists() && file.length() > 64L) return@withLock file
-            var bytes: ByteArray? = null
-            repeat(2) {
-                if (bytes != null) return@repeat
-                val candidate = try {
-                    apiClient.fetchCoverBytes(url)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    null
-                }
-                if (candidate != null && candidate.size > 64) {
-                    bytes = candidate
+        val deferred = inFlightCoverDownloads.compute(hash) { _, existing ->
+            if (existing != null && !existing.isCompleted) {
+                existing
+            } else {
+                engineScope.async {
+                    coverNetworkSemaphore.withPermit {
+                        sheetDownloadLock(hash).withLock {
+                            if (file.exists() && file.length() > 64L) return@withLock file
+                            var bytes: ByteArray? = null
+                            repeat(2) {
+                                if (bytes != null) return@repeat
+                                val candidate = try {
+                                    apiClient.fetchCoverBytes(url)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                if (candidate != null && candidate.size > 64) {
+                                    bytes = candidate
+                                }
+                            }
+                            val valid = bytes ?: return@withLock null
+                            val tmp = File(coverCacheDir, "$hash.tmp")
+                            tmp.writeBytes(valid)
+                            if (!tmp.renameTo(file)) {
+                                tmp.copyTo(file, overwrite = true)
+                                tmp.delete()
+                            }
+                            maybeTrimCoverDiskCache()
+                            file
+                        }
+                    }
                 }
             }
-            val valid = bytes ?: return@withLock null
-            val tmp = File(coverCacheDir, "$hash.tmp")
-            tmp.writeBytes(valid)
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
-            }
-            maybeTrimCoverDiskCache()
-            file
-        }
+        }!!
+        deferred.invokeOnCompletion { inFlightCoverDownloads.remove(hash, deferred) }
+        return deferred.await()
     }
 
     private fun maybeTrimCoverDiskCache() {
@@ -1228,7 +1348,7 @@ class IgonsoEngine(context: Context) {
         private const val MAX_COVER_DISK_BYTES = 150L * 1024L * 1024L
         private const val STANDARD_HARDWARE_MAX_PX = 3840
         private const val ANIMATED_MAX_PX = 1920
-        private const val COVER_MAX_PX = 1024
+        private const val COVER_MAX_PX = 640
         private const val TALL_BASE_PREVIEW_MAX_PX = 2048
         private const val TALL_WEBTOON_MIN_HEIGHT_PX = 2600
         private const val TALL_WEBTOON_RATIO = 2.5f

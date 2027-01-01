@@ -26,12 +26,13 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Decode Release Keystore
-        if: ${{ secrets.IGONSO_KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_B64: ${{ secrets.IGONSO_KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/igonso-release.jks"
-          echo "IGONSO_RELEASE_STORE_FILE=$RUNNER_TEMP/igonso-release.jks" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/igonso-release.jks"
+            echo "IGONSO_RELEASE_STORE_FILE=$RUNNER_TEMP/igonso-release.jks" >> "$GITHUB_ENV"
+          fi
 
       - name: Run Unit Tests & Release Lint
         run: |
